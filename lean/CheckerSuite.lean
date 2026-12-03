@@ -1,0 +1,1 @@
+-- Fixtures for the checker's own suite live under CheckerSuite/. Nothing here is a lemma of the attack.

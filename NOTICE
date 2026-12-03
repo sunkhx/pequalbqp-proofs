@@ -1,0 +1,13 @@
+pequalbqp-proofs
+Copyright 2026 OneMoreBench contributors
+
+This product includes software adapted from open-goat/pequalnp-proofs
+(https://github.com/open-goat/pequalnp-proofs), licensed under the Apache License 2.0:
+  - lean/CheckLemma.lean          (the verifier half of the checker)
+  - tools/check-lean.mjs           (the checker wrapper)
+  - tools/check-lean-memory.mjs    (memory-ending detection)
+  - tools/build.sh, tools/bin/lake (the build queue and lake shim)
+Each adapted file carries a header line stating that it was adapted and what was changed.
+
+This project depends on Physlib (https://github.com/leanprover-community/physlib, Apache License 2.0)
+and Mathlib (https://github.com/leanprover-community/mathlib4, Apache License 2.0).

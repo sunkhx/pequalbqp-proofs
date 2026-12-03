@@ -1,0 +1,23 @@
+name = "pequalbqp"
+defaultTargets = ["PEqualBQP"]
+
+# Physlib is pinned to one commit. It in turn pins Mathlib to fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+# (the v4.36.0 release, the same commit open-goat/pequalnp-proofs pins). The Lean version in
+# lean-toolchain is the one that commit names. Change them together or not at all.
+[[require]]
+name = "Physlib"
+git = "https://github.com/leanprover-community/physlib.git"
+rev = "1b49d81f276190985bdbfa272af364e2db43965d"
+
+[[lean_lib]]
+name = "PEqualBQP"
+
+# Fixtures for the checker's own suite. Never a default target.
+[[lean_lib]]
+name = "CheckerSuite"
+
+# The verifier half of the checker (tools/check-lean.mjs runs it). Compiled, never interpreted.
+[[lean_exe]]
+name = "checklemma"
+root = "CheckLemma"
+supportInterpreter = true

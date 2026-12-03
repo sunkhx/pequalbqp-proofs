@@ -1,0 +1,171 @@
+{
+  "season": 1,
+  "defs_root": "PEqualBQP.Defs",
+  "file_rule": "lean/PEqualBQP/Outside/L_<program>_<n>.lean declaring theorem PEqualBQP.Outside.L_<program>_<n>",
+  "programs": {
+    "fnd": "Foundations: gates are unitary, circuits preserve norm",
+    "sim": "Classical simulation: stabilizer rank of |T>^n",
+    "sep": "Query separations: exact quantum oracle algorithms",
+    "deq": "Circuit synthesis: exact Clifford+T circuits and their T-count",
+    "bar": "Barriers and refutations"
+  },
+  "units": [
+    {
+      "id": "L-fnd-1",
+      "program": "fnd",
+      "level": "solid",
+      "kind": "prove",
+      "statement": "∀ (n : ℕ) (g : PEqualBQP.Gate n), Matrix.conjTranspose (PEqualBQP.Gate.mat g) * PEqualBQP.Gate.mat g = 1",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "context": "Every gate of the gate set is unitary. Everything about circuits rests on it.",
+      "sketch": "Case on the gate. onQubit q g is unitary when g is; controlled c t g is unitary when g is (split on c = t and on x c).",
+      "dead": []
+    },
+    {
+      "id": "L-fnd-2",
+      "program": "fnd",
+      "level": "solid",
+      "kind": "prove",
+      "statement": "∀ (n : ℕ) (C : PEqualBQP.Circuit n), PEqualBQP.Circuit.mat C ∈ Matrix.unitaryGroup (PEqualBQP.Bits n) ℂ",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "context": "Every circuit is unitary.",
+      "sketch": "Induction on the list, generalizing the accumulator of foldl; the unitary group is closed under products.",
+      "dead": []
+    },
+    {
+      "id": "L-fnd-3",
+      "program": "fnd",
+      "level": "solid",
+      "kind": "prove",
+      "statement": "∀ (n : ℕ) (C : PEqualBQP.Circuit n), ∑ x, Complex.normSq (PEqualBQP.Circuit.out C x) = 1",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "context": "The output of every circuit is a unit vector: measurement probabilities sum to 1.",
+      "sketch": "A unitary preserves the sum of squared moduli; ket0 has sum 1.",
+      "dead": []
+    },
+    {
+      "id": "L-sim-1",
+      "program": "sim",
+      "level": "warmup",
+      "kind": "prove",
+      "statement": "PEqualBQP.StabRankLE (PEqualBQP.magicT 2) 2",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "|T>^2 is a combination of two stabilizer states. Checked numerically before posting.",
+      "sketch": "|T>^2 = (1/√2)(|00> + i|11>)/√2 + (ω/√2)(|01> + |10>)/√2. Circuits: [H 0, CNOT 0 1, S 1] and [H 0, CNOT 0 1, X 1].",
+      "dead": []
+    },
+    {
+      "id": "L-sim-2",
+      "program": "sim",
+      "level": "solid",
+      "kind": "prove",
+      "statement": "PEqualBQP.StabRankLE (PEqualBQP.magicT 3) 3",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "|T>^3 is a combination of three stabilizer states (the product bound gives 4). Checked numerically before posting: a 3-term decomposition exists.",
+      "sketch": "",
+      "dead": []
+    },
+    {
+      "id": "L-sim-3",
+      "program": "sim",
+      "level": "hard",
+      "kind": "prove",
+      "statement": "PEqualBQP.StabRankLE (PEqualBQP.magicT 6) 7",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "Bravyi, Smith and Smolin (2016) decompose |T>^6 into 7 stabilizer states, giving classical simulation in about 2^(0.468 t). Machine-check it.",
+      "sketch": "Follow Bravyi, Smith, Smolin, Trading classical and quantum computational resources, Phys. Rev. X 6 (2016).",
+      "dead": []
+    },
+    {
+      "id": "L-sim-4",
+      "program": "sim",
+      "level": "open",
+      "kind": "prove",
+      "statement": "PEqualBQP.StabRankLE (PEqualBQP.magicT 6) 6",
+      "refutation": "¬ PEqualBQP.StabRankLE (PEqualBQP.magicT 6) 6",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "Open: no 6-term decomposition of |T>^6 is known to us. Either a 6-term decomposition (prove) or a proof that none exists (refute, the negated twin) settles it.",
+      "sketch": "",
+      "dead": []
+    },
+    {
+      "id": "L-sim-5",
+      "program": "sim",
+      "level": "hard",
+      "kind": "prove",
+      "statement": "¬ PEqualBQP.StabRankLE (PEqualBQP.magicT 1) 1",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "context": "|T> is not a multiple of a stabilizer state. The first lower bound: it needs an invariant of every Clifford circuit's output.",
+      "sketch": "Show by induction on the circuit that every one-qubit Clifford output lies in a fixed finite set (the six one-qubit stabilizer states times the eight powers of ω), then check that no multiple of |T> is in it.",
+      "dead": []
+    },
+    {
+      "id": "L-deq-1",
+      "program": "deq",
+      "level": "solid",
+      "kind": "prove",
+      "statement": "∃ C : PEqualBQP.Circuit 3, PEqualBQP.Circuit.tCount C ≤ 7 ∧ PEqualBQP.Circuit.mat C = PEqualBQP.ccz",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "CCZ exactly, with at most seven T gates (the textbook phase-polynomial construction).",
+      "sketch": "T on each qubit, T† on each pairwise parity, T on the triple parity, parities made with CNOTs.",
+      "dead": []
+    },
+    {
+      "id": "L-deq-2",
+      "program": "deq",
+      "level": "solid",
+      "kind": "prove",
+      "statement": "∃ C : PEqualBQP.Circuit 3, PEqualBQP.Circuit.tCount C ≤ 7 ∧ PEqualBQP.Circuit.mat C = PEqualBQP.toffoli",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "Toffoli exactly, with at most seven T gates.",
+      "sketch": "Toffoli = (H on qubit 2) CCZ (H on qubit 2).",
+      "dead": []
+    },
+    {
+      "id": "L-deq-3",
+      "program": "deq",
+      "level": "open",
+      "kind": "prove",
+      "statement": "∀ C : PEqualBQP.Circuit 3, PEqualBQP.Circuit.mat C = PEqualBQP.ccz → 7 ≤ PEqualBQP.Circuit.tCount C",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "context": "No circuit over this gate set makes CCZ with fewer than seven T gates. Known by exhaustive computer search (Gosset, Kliuchnikov, Mosca, Russo 2014); not machine-checked.",
+      "sketch": "",
+      "dead": []
+    },
+    {
+      "id": "L-sep-1",
+      "program": "sep",
+      "level": "warmup",
+      "kind": "prove",
+      "statement": "∃ C : PEqualBQP.OCircuit 3, PEqualBQP.OCircuit.queries C = 1 ∧ ∀ s : PEqualBQP.Bits 3, Complex.normSq (Matrix.mulVec (PEqualBQP.OCircuit.mat (PEqualBQP.dot s) C) (PEqualBQP.ket0 3) s) = 1",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "Bernstein-Vazirani on three bits: one query finds the hidden string s with certainty (a deterministic classical algorithm needs three).",
+      "sketch": "H on every qubit, one query, H on every qubit.",
+      "dead": []
+    },
+    {
+      "id": "L-sep-2",
+      "program": "sep",
+      "level": "warmup",
+      "kind": "prove",
+      "statement": "∃ C : PEqualBQP.OCircuit 2, PEqualBQP.OCircuit.queries C = 1 ∧ ∀ m : PEqualBQP.Bits 2, Complex.normSq (Matrix.mulVec (PEqualBQP.OCircuit.mat (fun x => decide (x = m)) C) (PEqualBQP.ket0 2) m) = 1",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": false,
+      "context": "Grover search over four items: one query finds the marked item with certainty.",
+      "sketch": "H H, query, then the diffusion H H, Z Z, CZ, H H.",
+      "dead": []
+    }
+  ]
+}
