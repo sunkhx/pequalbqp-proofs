@@ -1,0 +1,76 @@
+name: Compose merged proofs
+on:
+  workflow_run:
+    workflows: ['Proof verification']
+    types: [completed]
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  plans:
+    if: vars.PBQP_DESK_URL != '' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    outputs:
+      keys: ${{ steps.ready.outputs.keys }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: ready
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+        run: |
+          python3 -B - <<'PY'
+          import json, os
+          from desk.frozen import HEX
+          from tools.desk_client import Desk
+          keys = Desk(os.environ['PBQP_DESK_URL']).request('compositions', auth=False)
+          if not isinstance(keys, list) or not all(isinstance(k, str) and HEX.fullmatch(k) for k in keys):
+              raise ValueError('invalid composition identifiers')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('keys=' + json.dumps(keys[:256]), file=output)
+          PY
+  compose:
+    needs: plans
+    if: needs.plans.outputs.keys != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: ${{ fromJSON(needs.plans.outputs.keys) }}
+    concurrency:
+      group: composition-${{ matrix.plan }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MATHLIB_NO_CACHE_ON_UPDATE: '1'
+      LAKE_ARTIFACT_CACHE: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Bind the parent and merged inputs to this default-branch revision
+        id: prepare
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PLAN: ${{ matrix.plan }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/intake"
+          python3 -I .github/scripts/proof_pr.py compose "$RUNNER_TEMP/intake" "$PLAN"
+          if [[ -f $RUNNER_TEMP/intake/input.json ]]; then echo 'ready=true' >> "$GITHUB_OUTPUT"; fi
+      - if: steps.prepare.outputs.ready == 'true'
+        run: bash .github/scripts/hosted-kernel.sh install
+      - if: steps.prepare.outputs.ready == 'true'
+        run: python3 -I .github/scripts/proof_pr.py prebuild "$RUNNER_TEMP/intake"
+      - if: steps.prepare.outputs.ready == 'true'
+        run: bash .github/scripts/hosted-kernel.sh judge
+      - name: Attest the kernel-checked composition
+        if: steps.prepare.outputs.ready == 'true'
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PBQP_DESK_RECEIPT_KEY: ${{ secrets.PBQP_DESK_RECEIPT_KEY }}
+        run: python3 -I .github/scripts/desk_receipt.py composed "$RUNNER_TEMP/intake/certificate.json"

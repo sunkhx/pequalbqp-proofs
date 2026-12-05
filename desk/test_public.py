@@ -42,7 +42,10 @@ class Discovery(unittest.TestCase):
         self.assertIn(b"trunk", text)
         _, data = self.get("/desk/units?program=fnd")
         units = json.loads(data)["units"]
-        self.assertEqual(len(units), 3)
+        expected = {u['id'] for u in self.ledger.units.values() if u['program'] == 'fnd'}
+        self.assertCountEqual([u['id'] for u in units], expected)
+        _, stats = self.get('/desk/stats')
+        self.assertEqual(json.loads(stats)['units'], len(self.ledger.units))
         self.assertTrue(all(u["status"] == "open" for u in units))
         with self.ledger.tx() as c:
             self.assertEqual(c.execute("SELECT count(*) FROM leases").fetchone()[0], 0)

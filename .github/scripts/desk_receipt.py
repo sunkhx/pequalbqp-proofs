@@ -150,6 +150,18 @@ def receipt(kind, event, env):
                      statement_sha256=env["STATEMENT_SHA256"])
         if not all(proof.values()) or not all(re.fullmatch(r"[0-9a-f]{64}", proof[k]) for k in ("sha256", "statement_sha256")):
             raise ValueError("missing or invalid intake metadata")
+        if env.get('PROOF_ENVIRONMENT'):
+            proof['environment'] = env['PROOF_ENVIRONMENT']
+        if env.get('ANSWER_JSON'):
+            answer = json.loads(env['ANSWER_JSON'])
+            lines = git('show', pr['head']['sha'] + ':' + proof['path']).splitlines()
+            if not lines or lines[0] != ('-- PBQP ' + answer['claim']).encode('ascii'):
+                raise ValueError('kernel claim header differs from Git proof bytes')
+            proof['answer'] = answer
+        if env.get('REDUCTION_JSON'):
+            proof['reduction'] = json.loads(env['REDUCTION_JSON'])
+        elif env.get('REQUIRE_REDUCTION') == 'true' and Path(proof['path']).name.startswith('R_'):
+            raise ValueError('missing kernel reduction evidence')
         verify_intake(pr['base']['sha'], pr['head']['sha'], proof)
         return dict(common, base=pr["base"]["sha"], head_seen_at=epoch(pr["updated_at"]), **proof)
     if kind != "merged" or event["action"] != "closed" or pr["merged"] is not True:
@@ -169,7 +181,7 @@ def deliver(url, key, payload):
         raise ValueError("PBQP_DESK_RECEIPT_KEY is missing")
     root = dest.path.rstrip('/')
     endpoint = (root if root.endswith('/desk') else root + '/desk') + '/receipts'
-    acknowledgments = {'seen': ('witnessed',), 'closed': ('closed',),
+    acknowledgments = {'seen': ('witnessed',), 'closed': ('closed',), 'composed': ('recorded',),
                        'accepted': ('awaiting_merge', 'settled', 'surplus', 'preseason'),
                        'merged': ('awaiting_accepted', 'settled', 'surplus', 'preseason')}
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -209,12 +221,17 @@ def main():
     if not url:
         return
     key = os.environ.pop("PBQP_DESK_RECEIPT_KEY", "")  # Do not pass the key to Git subprocesses.
-    data = receipt(sys.argv[1], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()), os.environ)
+    if sys.argv[1] == 'composed':
+        evidence = json.loads(Path(sys.argv[2]).read_bytes())
+        data = dict(kind='composed', repo=os.environ['GITHUB_REPOSITORY'], revision=os.environ['GITHUB_SHA'],
+                    run_id=int(os.environ['GITHUB_RUN_ID']), plan=evidence['plan'], proof_sha256=evidence['proof_sha256'])
+    else:
+        data = receipt(sys.argv[1], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()), os.environ)
     if data is None:
         print("Not a single-proof merge; no receipt due.")
         return
     deliver(url, key, data)
-    print(f"Desk acknowledged the {data['kind']} receipt for PR #{data['pr']}.")
+    print(f"Desk acknowledged the {data['kind']} receipt.")
 
 
 if __name__ == "__main__":

@@ -113,6 +113,20 @@ class GitEvidence(unittest.TestCase):
         tree = self.git('rev-parse', copy + '^{tree}') if copy else self.git('write-tree')
         return self.git('commit-tree', tree, '-m', message, *(arg for p in parents for arg in ('-p', p)))
 
+    def test_verified_answer_header_must_come_from_the_immutable_head(self):
+        data = b'-- PBQP found 2\r\n-- fixture\r\n'
+        self.path.write_bytes(data)
+        head = self.commit('typed claim', self.base)
+        self.path.write_bytes(b'-- PBQP found 3\n')
+        opened = event()
+        opened['pull_request']['head']['sha'] = head
+        opened['pull_request']['base']['sha'] = self.base
+        answer = dict(claim='found 2', goal_sha256='9' * 64)
+        env = dict(ENV, ANSWER_JSON=json.dumps(answer), PROOF_SHA256=hashlib.sha256(data).hexdigest())
+        self.assertEqual(desk.receipt('accepted', opened, env)['answer'], answer)
+        with self.assertRaisesRegex(ValueError, 'header'):
+            desk.receipt('accepted', opened, dict(env, ANSWER_JSON=json.dumps(dict(answer, claim='found 3'))))
+
     def test_rebase_squash_merge_receipts_bind_the_same_original_range(self):
         opened = event()
         pr = opened['pull_request']

@@ -10,6 +10,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))  # -I; import the trusted base's claim rules.
+from desk.quantum_claim import TYPED, proof_goal  # noqa: E402
+from desk import frozen, reductions  # noqa: E402
+from tools.desk_client import Desk, ResponseError  # noqa: E402
+
 OUTSIDE = Path("lean/PEqualBQP/Outside")
 LIMIT = 512 * 1024
 
@@ -43,6 +48,18 @@ def select_unit(changes, units, root):
     slug = match[1] or match[2]
     uid = "L-" + slug.replace("_", "-")
     unit = next((u for u in units if u["id"] == uid), None)
+    if frozen.CHILD.fullmatch(uid) and os.getenv('PBQP_DESK_URL'):
+        try:
+            row = Desk(os.environ['PBQP_DESK_URL']).request('row', query={'gap': uid}, auth=False)
+            by_id = {u['id']: u for u in units}
+            unit, origin = frozen.validated_base_unit(row, uid, root, by_id)
+            unit['origin'] = dict(origin, statement=by_id[origin['parent']]['statement'])
+        except ResponseError as exc:
+            if exc.status != 404:
+                raise
+            raise Refused('unknown frozen child') from exc
+        except ValueError as exc:
+            raise Refused(str(exc)) from exc
     if unit is None:
         raise Refused("the unit is absent from the base catalog")
     if (root / path).exists() or (root / OUTSIDE / f"L_{slug}.lean").exists():
@@ -53,8 +70,9 @@ def select_unit(changes, units, root):
         modes = ["reduce"]
     elif unit["kind"] == "prove":
         modes = ["check", "refute"] if unit.get("refutation") else ["check"]
-    elif unit["kind"] == "refute":
-        modes = ["refute"]
+    elif unit["kind"] == "refute" or unit["kind"] in TYPED:
+        # A standalone refutation already publishes the full negated goal.
+        modes = ["check"]
     else:
         raise Refused("unsupported unit kind")
     return path, unit, modes
@@ -85,6 +103,18 @@ def proof_bytes(api, base, head, path, expected):
     return data
 
 
+def checked_imports(root, source, allowed):
+    guard = subprocess.run([sys.executable, '-I', root / 'tools/file-guard.py', source, *allowed],
+                           capture_output=True, text=True, env={**os.environ, 'PBQP_LIST_IMPORTS': '1'})
+    if guard.returncode == 1 and 'REFUSED:' in guard.stderr:
+        raise Refused(guard.stderr.strip())
+    guard.check_returncode()
+    imports = guard.stdout.splitlines()
+    if any(m not in allowed and not re.fullmatch(r'(?:Mathlib|QuantumInfo)(?:\.[A-Za-z][A-Za-z0-9_]*)*', m) for m in imports):
+        raise RuntimeError('unexpected import returned by the guard')
+    return imports
+
+
 def prepare(work, base, head, api=github, root=ROOT):
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     if current != oid(base):
@@ -98,22 +128,56 @@ def prepare(work, base, head, api=github, root=ROOT):
     with target.open("xb") as f:
         f.write(data)
     try:
-        guard = subprocess.run([sys.executable, "-I", root / "tools/file-guard.py", target, *unit["imports"]],
-                               capture_output=True, text=True, env={**os.environ, "PBQP_LIST_IMPORTS": "1"})
-        if guard.returncode == 1 and "REFUSED:" in guard.stderr:
-            raise Refused(guard.stderr.strip())
-        guard.check_returncode()
-        imports = guard.stdout.splitlines()
-        for mod in imports:
-            if mod not in unit["imports"] and not re.fullmatch(r"(?:Mathlib|QuantumInfo)(?:\.[A-Za-z][A-Za-z0-9_]*)*", mod):
-                raise RuntimeError("unexpected import returned by the guard")
+        imports = checked_imports(root, target, unit['imports'])
+        if origin := unit.get('origin'):
+            imports += checked_imports(root, root / origin['path'], unit['imports'])
+            (work / 'origin-statement').write_text(origin['statement'], encoding='utf-8')
     finally:
         target.unlink()
+    try:
+        kernel_goal = proof_goal(unit, data)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
     (work / "proof.lean").write_bytes(data)
+    # The lease/receipt hashes the frozen predicate. The proof hash binds its answer header.
     (work / "statement").write_text(unit["statement"], encoding="utf-8")
+    (work / "kernel-statement").write_text(kernel_goal, encoding="utf-8")
+    if unit['kind'] in TYPED:
+        result = dict(claim=data.splitlines()[0].decode('ascii').removeprefix('-- PBQP '),
+                      goal_sha256=hashlib.sha256(kernel_goal.encode()).hexdigest())
+        (work / 'answer.json').write_text(json.dumps(result, separators=(',', ':')), encoding='ascii')
     (work / "input.json").write_text(json.dumps(dict(path=str(path), unit=unit["id"], modes=modes,
-                                                       imports=imports, sha256=hashlib.sha256(data).hexdigest())))
+                                                       imports=imports, allowed_imports=unit['imports'],
+                                                       practice_only=bool(unit.get('practice_only')), origin=unit.get('origin'),
+                                                       sha256=hashlib.sha256(data).hexdigest())))
     print(f"{unit['id']} · {path} · base {base} · head {head}", flush=True)
+
+
+def prepare_composition(work, key, plan, root=ROOT):
+    if not frozen.HEX.fullmatch(key) or frozen.fingerprint(plan) != key:
+        raise ValueError('composition plan digest mismatch')
+    units = json.loads((root / 'units/season-1.json').read_bytes())['units']
+    parent = next(u for u in units if u['id'] == plan['parent'] and u['kind'] == 'prove' and u['reductions'])
+    if frozen.sha(parent['statement'].encode()) != plan['goal'] or frozen.environment(root) != plan['environment']:
+        raise ValueError('composition goal or environment changed')
+    inputs = plan['inputs']
+    if not 3 <= len(inputs) <= 5 or len({r['path'] for r in inputs}) != len(inputs):
+        raise ValueError('invalid composition arity or repeated input')
+    imports = set()
+    for i, r in enumerate(inputs):
+        stem = 'R_' + re.escape(parent['id'][2:].replace('-', '_')) + r'_[1-9][0-9]{0,2}' if i == 0 else r'L_child_[0-9a-f]{64}'
+        if not re.fullmatch(re.escape(frozen.OUTSIDE) + stem + r'\.lean', r['path']):
+            raise ValueError('invalid composition input path')
+        source = root / r['path']
+        if source.is_symlink() or frozen.sha(source.read_bytes()) != r['sha256']:
+            raise ValueError('merged composition input missing or changed')
+        imports.update(checked_imports(root, source, parent['imports']))
+    path, data = reductions.composition(plan, parent['statement'])
+    (work / 'proof.lean').write_bytes(data)
+    (work / 'kernel-statement').write_text(parent['statement'], encoding='utf-8')
+    meta = dict(path=path, modes=['check'], imports=sorted(imports), sha256=frozen.sha(data), plan=plan)
+    (work / 'input.json').write_text(json.dumps(meta))
+    return meta
 
 
 def prebuild(meta):
@@ -136,30 +200,68 @@ def prebuild(meta):
     subprocess.run(["lake", "build", "checklemma", *("+" + m for m in sorted(imports))], cwd=lean, check=True)
 
 
+def kernel(root, path, statement, mode, sha256):
+    result = subprocess.run(['node', root / 'tools/check-lean.mjs', root / path, statement, mode],
+                            cwd=root, text=True, stdout=subprocess.PIPE)
+    print(result.stdout, end='', flush=True)
+    lines = result.stdout.strip().splitlines()
+    mod = reductions.module(path)
+    if result.returncode == 1 and lines and lines[-1].startswith('REJECTED ('):
+        raise Refused(lines[-1])
+    if result.returncode != 0 or not lines or not lines[-1].startswith(f'ACCEPTED ({mode}): {mod};'):
+        raise RuntimeError(f'kernel checker could not judge (exit {result.returncode})')
+    manifest, = [json.loads(line[9:]) for line in lines if line.startswith('MANIFEST ')]
+    if dict(module=mod, sha256=sha256) not in manifest['rests_on']:
+        raise RuntimeError('checker manifest does not bind the submitted bytes')
+    children = []
+    if mode == 'reduce':
+        for line in (s for s in lines if s.startswith('CHILD ')):
+            prefix = f'CHILD {len(children) + 1} '
+            if not line.startswith(prefix):
+                raise RuntimeError('unordered kernel child list')
+            children.append(line[len(prefix):])
+        if [s for s in lines if s.startswith('CHILDREN ')] != [f'CHILDREN {len(children)}'] or not 2 <= len(children) <= 4:
+            raise RuntimeError('incomplete kernel child list')
+    return manifest, children
+
+
 def judge(work, meta, root=ROOT):
     target = root / meta["path"]
     data = (work / "proof.lean").read_bytes()
     if hashlib.sha256(data).hexdigest() != meta["sha256"]:
         raise RuntimeError("proof changed after intake")
-    with target.open("xb") as f:
+    statement = work / 'kernel-statement'
+    if origin := meta.get('origin'):
+        # The Desk locates the reduction. Lean independently establishes membership on this base.
+        _, premises = kernel(root, origin['path'], work / 'origin-statement', 'reduce', origin['sha256'])
+        if statement.read_text() not in premises:
+            raise Refused('the frozen goal is absent from the merged reduction')
+    with target.open('xb') as f:
         f.write(data)
     try:
-        for mode in meta["modes"]:
-            result = subprocess.run(["node", root / "tools/check-lean.mjs", target, work / "statement", mode],
-                                    cwd=root, text=True, stdout=subprocess.PIPE)
-            print(result.stdout, end="", flush=True)
-            lines = result.stdout.strip().splitlines()
-            module = ".".join(Path(meta["path"]).with_suffix("").parts[1:])
-            if result.returncode == 0 and lines and lines[-1].startswith(f"ACCEPTED ({mode}): {module};"):
-                manifest = json.loads(next(line[9:] for line in lines if line.startswith("MANIFEST ")))
-                if {"module": module, "sha256": meta["sha256"]} not in manifest["rests_on"]:
-                    raise RuntimeError("checker manifest does not bind the submitted bytes")
-                return
-            if result.returncode != 1 or not lines or not lines[-1].startswith("REJECTED ("):
-                raise RuntimeError(f"kernel checker could not judge (exit {result.returncode})")
-            if not lines[-1].startswith("REJECTED (statement)"):
-                break
-        raise Refused("proof did not pass the kernel check")
+        for mode in meta['modes']:
+            try:
+                manifest, children = kernel(root, meta['path'], statement, mode, meta['sha256'])
+            except Refused as exc:
+                if str(exc).startswith('REJECTED (statement)') and mode != meta['modes'][-1]:
+                    continue
+                raise
+            epoch = frozen.environment(root)
+            (work / 'environment').write_text(epoch, encoding='ascii')
+            if mode == 'reduce':
+                evidence = dict(environment=epoch, imports=meta['allowed_imports'], children=children,
+                                statement=statement.read_text(), practice_only=meta['practice_only'])
+                if not reductions.check_evidence(evidence):
+                    raise RuntimeError('invalid kernel child evidence')
+                (work / 'reduction.json').write_text(json.dumps(evidence, separators=(',', ':')))
+            if 'plan' in meta:
+                for row in meta['plan']['inputs']:
+                    if dict(module=reductions.module(row['path']), sha256=row['sha256']) not in manifest['rests_on']:
+                        raise RuntimeError('composition manifest disagrees with the frozen input')
+                certificate = dict(plan=frozen.fingerprint(meta['plan']), proof_sha256=meta['sha256'])
+                (work / 'certificate.json').write_text(json.dumps(certificate))
+            return
+        raise RuntimeError('no proof mode supplied')
     finally:
         target.unlink()
 
@@ -167,7 +269,17 @@ def judge(work, meta, root=ROOT):
 def main():
     command, directory, *args = sys.argv[1:]
     work = Path(directory).resolve()
-    if command == "prepare":
+    if command == 'compose':
+        key, = args
+        try:
+            plan = Desk(os.environ['PBQP_DESK_URL']).request('compositions', query={'plan': key}, auth=False)
+        except ResponseError as exc:
+            if exc.status != 404:
+                raise
+            print('Composition already resolved or superseded.')
+            return
+        prepare_composition(work, key, plan)
+    elif command == "prepare":
         prepare(work, *args)
     else:
         meta = json.loads((work / "input.json").read_text())

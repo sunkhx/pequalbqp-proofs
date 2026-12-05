@@ -8,6 +8,7 @@ on:
       - 'tools/pbqp.sh'
       - '.github/scripts/**'
       - '.github/workflows/authoritative.yml'
+      - '.github/workflows/compose.yml'
       - '.github/workflows/desk-tests.yml'
 permissions:
   contents: read
@@ -22,5 +23,6 @@ jobs:
       - name: Exercise the desk and proof intake without network services or secrets
         run: |
           bash -n tools/pbqp.sh
+          bash -n .github/scripts/hosted-kernel.sh
           python3 -B -m unittest discover -s desk -v
           python3 -B -m unittest discover -s .github/scripts -v

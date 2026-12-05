@@ -1,11 +1,14 @@
 """Regression tests for Desk assignment at the HTTP/SQLite transaction boundary."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import hmac
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from threading import Event
 import unittest
@@ -142,6 +145,81 @@ class AssignmentTests(unittest.TestCase):
                 lease_id=lid,
             ),
         )
+
+    def test_each_quantum_family_has_a_ranked_unit_distinct_from_its_fixture(self):
+        units = json.loads((Path(__file__).resolve().parents[1] / 'units/season-1.json').read_bytes())['units']
+        self.reopen(units)
+        practice = {u['statement'] for u in units if u.get('practice_only')}
+        for kind, level, uid, price in [('value', 'hard', 'L-deq-7', 140), ('refute', 'hard', 'L-bar-2', 140),
+                                       ('search', 'solid', 'L-deq-8', 45)]:
+            result = self.next(f'kind={kind}&level={level}')
+            self.assertEqual((result['unit_id'], result['price']), (uid, price))
+            self.assertNotIn(self.ledger.units[uid]['statement'], practice)
+            if kind == 'search':
+                later = self.next('kind=search&level=solid&another=1')
+                self.assertEqual((later['unit_id'], later['price']), ('L-deq-9', 45))
+                shards = [self.ledger.units[row['unit_id']] for row in (result, later)]
+                self.assertEqual([u['search_range'] for u in shards], [[0, 512], [512, 4**5]])
+                self.assertEqual(*[u['statement'].split(' ∧ ', 2)[2] for u in shards])
+            self.assertEqual(self.request('release', {'lease': result['id'], 'reason': 'other'})[0], 200)
+
+    def test_search_range_matches_its_frozen_lean_predicate(self):
+        units = json.loads((Path(__file__).resolve().parents[1] / 'units/season-1.json').read_bytes())['units']
+        u = next(u for u in units if u['kind'] == 'search')
+        for bounds in (None, [], [0], [0, 0], [1, 0], [False, 2], ['0', 2], [-1, 2], [0, 10001], [0, 3]):
+            with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, 'search range'):
+                self.reopen([dict(u, search_range=bounds)])
+
+    def test_search_shards_and_exhausted_reports(self):
+        catalog = json.loads((Path(__file__).resolve().parents[1] / 'units/season-1.json').read_bytes())['units']
+        self.reopen(catalog)
+        status, first = self.request('next?kind=search&mode=check')
+        self.assertEqual(status, 200)
+        self.assertEqual(first['gap']['search_range'], [0, 2])
+        lid = first['lease']['id']
+        self.assertEqual(self.next('kind=search')['id'], lid)
+        second = self.next('another=1&kind=search')
+        self.assertEqual(self.ledger.units[second['unit_id']]['search_range'], [2, 4])
+        self.assertEqual(self.request('release', {'lease': second['id'], 'reason': 'missing_lemma'})[0], 200)
+        report = {'lease': lid, 'reason': 'exhausted'}
+        # Run an exact integer-matrix search over the two assigned shards. Its hash
+        # identifies the reported program; the independent Lean cases establish the result.
+        program = b'''import sys
+I = ((1,0),(0,1))
+X = ((0,1),(1,0))
+Z = ((1,0),(0,-1))
+words = [[], [Z], [X], [X,Z]]
+for code in range(int(sys.argv[1]), int(sys.argv[2])):
+    matrix = I
+    for gate in words[code]:
+        matrix = tuple(tuple(sum(gate[i][k]*matrix[k][j] for k in range(2))
+                             for j in range(2)) for i in range(2))
+    if matrix == X:
+        print(code)
+'''
+        for bounds, output in [(first['gap']['search_range'], b''), ([2, 4], b'2\n')]:
+            self.assertEqual(subprocess.check_output([sys.executable, '-I', '-', *map(str, bounds)], input=program), output)
+        sha = sha256(program).hexdigest()
+        for fields in ({}, {'program_sha256': None}, {'program_sha256': 5}, {'program_sha256': sha.upper()},
+                       {'program_sha256': sha[:-1]}, {'program_sha256': sha, 'search_range': [0, 4]},
+                       {'program_sha256': sha, 'reason': 'other'}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.request('release', report | fields)[0], 400)
+                self.assertTrue(self.request('lease?id=' + lid)[1]['live'])
+        status, evidence = self.request('release', report | {'program_sha256': sha})
+        self.assertEqual(status, 200)
+        self.assertEqual((evidence['evidence'], evidence['search_range'], evidence['program_sha256']),
+                         ('self_reported', [0, 2], sha))
+        self.reopen(catalog)
+        self.assertEqual(self.request('lease?id=' + lid)[1], evidence)
+        self.assertEqual(self.request('row?gap=' + first['gap']['id'])[1]['status'], 'open')
+        self.assertEqual(self.next('kind=search')['unit_id'], second['unit_id'])
+        with self.ledger.tx() as c:
+            other = self.ledger.next(c, B, self.now, kind='search')
+            self.assertEqual(other['gap']['search_range'], [0, 2])
+            self.assertEqual(c.execute('SELECT count(*) FROM contributions').fetchone()[0], 0)
+        value = self.next('kind=value&another=1')
+        self.assertEqual(self.request('release', dict(report, lease=value['id'], program_sha256=sha))[0], 400)
 
     def test_capacity_counts_checked_direct_work_minus_only_recent_natural_expiry(self):
         other = [

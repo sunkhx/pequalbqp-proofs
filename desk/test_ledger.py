@@ -198,6 +198,22 @@ class DeskTests(unittest.TestCase):
             self.receipt(m), dict(points=0, state="settled", reason="statement_changed")
         )
 
+    def test_public_search_answer_requires_matching_goal_and_landed_bytes(self):
+        from desk.public import public_read
+        from desk.quantum_claim import goal
+
+        uid, claim = 'L-deq-6', 'found 2'
+        def read():
+            return public_read(self.ledger, '/desk/row', {'gap': uid}, self.now)
+        a, m = self.receipts(uid, None)
+        result = dict(claim=claim, goal_sha256=digest(goal(self.ledger.units[uid], claim)))
+        with self.assertRaisesRegex(DeskError, 'instantiated goal'):
+            self.receipt(dict(a, answer=dict(result, goal_sha256='0' * 64)))
+        self.receipt(dict(a, answer=result))
+        self.assertNotIn('verified_answer', read())
+        self.receipt(m)
+        self.assertEqual(read()['verified_answer'], dict(result, pr=m['pr']))
+
     def test_reductions_quarter_price_no_repeated_bounty_and_original_stays_open(self):
         uid = "L-fnd-1"
         expected = [16, 0, 16, 16, 0]

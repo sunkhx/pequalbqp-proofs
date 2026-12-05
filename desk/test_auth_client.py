@@ -153,11 +153,50 @@ class ClientTests(unittest.TestCase):
 
     def copy_repo(self):
         root = self.tmp / 'proofs'
-        for file in ('tools/pbqp.sh', 'tools/desk_client.py', 'tools/file-guard.py', 'units/season-1.json'):
+        for file in ('tools/pbqp.sh', 'tools/desk_client.py', 'tools/file-guard.py', 'desk/quantum_claim.py', 'desk/frozen.py', 'units/season-1.json'):
             (root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / file, root / file)
         self.enter_patch(patch.object(client, 'ROOT', root))
         return root
+
+    def test_refute_unit_proves_its_published_goal_and_twin_negates_it(self):
+        root = self.copy_repo()
+        unit = client._catalog()['L-bar-1']
+        for u, expected, kernel_mode in [(unit, unit['statement'], 'check'),
+                (dict(unit, id='L-twin-1', kind='prove', statement='P', refutation=True), '¬ (P)', 'refute')]:
+            with self.subTest(uid=u['id']), redirect_stdout(StringIO()):
+                rel = client.local_file(u, 'refute')
+                self.assertIn(f' : ({expected}) := by', (root / rel).read_text())
+                self.assertEqual((root / '.pbqp-state' / (u['id'] + '.stmt')).read_text(), u['statement'])
+                self.assertEqual(client._kernel_mode(u, 'refute'), kernel_mode)
+
+    def test_typed_claim_commands_bind_the_integer_and_shard(self):
+        root = self.copy_repo()
+        cli = root / 'tools/pbqp.sh'
+        env = dict(os.environ, PBQP_DESK_URL='')
+        def run(*args):
+            return subprocess.run([cli, *args], env=env, text=True, capture_output=True)
+        for uid, command, claim in [('L-deq-4', ['value', 'L-deq-4', '1'], 'value 1'),
+                                    ('L-deq-5', ['search', 'L-deq-5', 'exhausted'], 'exhausted'),
+                                    ('L-deq-6', ['search', 'L-deq-6', 'found', '2'], 'found 2')]:
+            with self.subTest(uid=uid):
+                target = root / client.OUTSIDE / (uid.replace('-', '_') + '.lean')
+                self.assertIn('awaiting claim', run('take', uid).stdout)
+                self.assertFalse(target.exists())
+                result = run(*command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(target.read_text().splitlines()[0], '-- PBQP ' + claim)
+                self.assertIn('existing file kept', run(*command).stdout)
+        target = root / client.OUTSIDE / 'L_deq_6.lean'
+        original = target.read_bytes()
+        for args in [('value', 'L-deq-6', '2'), ('value', 'L-deq-4', '01'),
+                     ('value', 'L-deq-4', '+2'), ('value', 'L-deq-4', '1.0'), ('value', 'L-deq-4', '10000'),
+                     ('search', 'L-deq-6', 'found'), ('search', 'L-deq-6', 'found', '1'),
+                     ('search', 'L-deq-6', 'found', '3'), ('search', 'L-deq-6', 'found', '4'),
+                     ('search', 'L-deq-6', 'exhausted', '2'), ('search', 'L-unknown', 'exhausted')]:
+            with self.subTest(args=args):
+                self.assertNotEqual(run(*args).returncode, 0)
+                self.assertEqual(target.read_bytes(), original)
 
     def test_url_and_scoped_secret_storage(self):
         for url in ('http://localhost', 'http://127.0.0.2:8123', 'http://[::1]:9', self.url):
@@ -230,6 +269,18 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(json.loads(calls[2].data), {'lease': 'lease-1', 'reason': 'out_of_time'})
         self.assertTrue(all(r.get_header('Authorization') == 'Bearer desk-secret' for r in calls[:3]))
         self.assertIsNone(calls[3].get_header('Authorization'))
+
+    def test_exhausted_release_arguments(self):
+        self.desk.save_token('desk-secret')
+        sha = 'ab' * 32
+        calls = self.replies((200, {'live': False}))
+        for args in [('exhausted',), ('exhausted', 'ab'), ('exhausted', sha.upper()), ('other', sha)]:
+            with self.subTest(args=args), self.assertRaises(client.DeskError):
+                self.cli('release', 'lease-1', *args)
+        self.assertEqual(calls, [])
+        self.cli('release', 'lease-1', 'exhausted', sha, '--forecast', '42')
+        self.assertEqual(json.loads(calls[0].data), {'lease': 'lease-1', 'reason': 'exhausted',
+                                                     'program_sha256': sha, 'forecast': 42})
 
     def test_assignment_creates_local_skeleton_and_manual_pr_line(self):
         root = self.copy_repo()
@@ -459,6 +510,70 @@ class ClientTests(unittest.TestCase):
             self.cli('submit', self.uid, '--open')
         self.assertEqual(len(self.payloads), 1)
 
+    def test_send_from_a_draft_preserves_index_and_recovers_after_lost_release(self):
+        git = self.submit_fixture()
+        # Start from a checked, uncommitted proof and an unrelated staged edit.
+        git('reset', '--mixed', self.base_sha)
+        root = self.proof.parents[3]
+        (root / 'unrelated').write_text('private draft')
+        git('add', 'unrelated')
+        before = git('write-tree')
+        remote = root.parent / 'published.git'
+        subprocess.check_call(['git', 'init', '--bare', '--quiet', remote])
+        real_git, github = client._git, client._github.side_effect
+        pushed = {}
+
+        def local_git(*args):
+            if args[0] == 'push':
+                _, _, url, spec = args
+                self.assertEqual(url, f'https://github.com/{self.fork}.git')
+                pushed['head'], _, ref = spec.partition(':')
+                pushed['branch'] = ref.removeprefix('refs/heads/')
+                return real_git('push', str(remote), spec)
+            return real_git(*args)
+
+        def api(endpoint, *args, body=None):
+            if endpoint.startswith(f'repos/{self.repo}/pulls?'):
+                return [self.pulls]
+            if endpoint.startswith(f'repos/{self.fork}/git/ref/'):
+                return {'object': {'sha': pushed['head']}}
+            if endpoint.startswith(f'repos/{self.repo}/compare/'):
+                return self.responses[self.compare]
+            if body:
+                self.pr['head'].update(ref=pushed['branch'], sha=pushed['head'])
+            return github(endpoint, *args, body=body)
+
+        releases = []
+        def desk_response(route, **kwargs):
+            if route == 'release':
+                releases.append(kwargs['body'])
+                if len(releases) == 1:
+                    raise client.DeskError('connection lost')
+                return dict(forecast_recorded=True)
+            return self.lease
+
+        with patch.object(client, '_git', side_effect=local_git), patch.object(client, '_github', side_effect=api), \
+                patch.object(self.desk, 'request', side_effect=desk_response):
+            with self.assertRaisesRegex(client.DeskError, 'connection lost'):
+                self.cli('submit', self.uid, '--send', '--forecast', '0')
+            self.assertIn('Forecast recorded', self.cli('submit', self.uid, '--send', '--forecast', '0'))
+        self.assertEqual(len(self.payloads), 1)
+        self.assertEqual(releases, [dict(lease=self.lid, reason='submitted', forecast=0)] * 2)
+        self.assertEqual((git('write-tree'), git('rev-parse', 'HEAD')), (before, self.base_sha))
+        self.assertEqual(git('diff', '--name-status', self.base_sha, pushed['head']), 'A\t' + self.rel)
+
+    def test_unleased_submission_publishes_without_claiming_or_returning_a_lease(self):
+        self.submit_fixture()
+        self.pr['body'] = 'Unleased contribution (zero proof points).'
+        self.desk.request.side_effect = lambda route, **opts: TARGET if route == 'units' and opts.get('auth') is False else self.fail(route)
+        self.desk.lease_path(self.uid).unlink()
+        url = self.cli('submit', self.uid, '--unleased', '--open')
+        self.assertIn(f'https://github.com/{self.repo}/pull/17', url)
+        self.assertEqual(self.payloads[0]['body'], self.pr['body'])
+        self.assertEqual(len(self.desk.request.call_args_list), 1)
+        with self.assertRaisesRegex(client.DeskError, 'forecast'):
+            self.cli('submit', self.uid, '--unleased', '--open', '--forecast', '0')
+
     def test_submit_detects_branch_motion_before_and_during_create(self):
         self.submit_fixture()
         github = client._github.side_effect
@@ -475,7 +590,7 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(client.DeskError, 'PR created at https://github.com/.*/pull/17'):
             self.cli('submit', self.uid, '--open')
         self.assertEqual(len(self.payloads), 1)
-        self.assertTrue(all(call.args == ('lease',) for call in self.desk.request.call_args_list))
+        self.assertEqual([call.args[0] for call in self.desk.request.call_args_list], ['lease', 'lease', 'beat'])
 
     def test_submit_recovers_the_existing_pr_after_a_lost_creation_reply(self):
         self.submit_fixture()

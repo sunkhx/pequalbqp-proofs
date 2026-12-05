@@ -11,26 +11,37 @@ export PATH="$HOME/.elan/bin:$PATH"
 usage() {
   cat <<'USAGE'
 tools/pbqp.sh setup | list [--program PROGRAM] [--level LEVEL]
-tools/pbqp.sh next [--unit UNIT] [--program PROGRAM] [--level LEVEL] [--refute|--reduce]
+tools/pbqp.sh next [--unit UNIT | --proof-of UNIT] [--hard] [--program PROGRAM] [--level LEVEL]
+                   [--kind prove|refute|cut|value|search] [--refute|--reduce]
 tools/pbqp.sh take UNIT [--refute|--reduce]
-tools/pbqp.sh check UNIT [--refute|--reduce]
-tools/pbqp.sh submit UNIT [--refute|--reduce] [--open]
+tools/pbqp.sh value UNIT K | search UNIT found CODE | search UNIT exhausted
+tools/pbqp.sh tidy UNIT [--refute|--reduce]  (remove Lean comments, keep the quantum claim)
+tools/pbqp.sh check UNIT [--refute|--reduce] [--allow-sorry]  (draft only with --allow-sorry)
+tools/pbqp.sh submit UNIT [--refute|--reduce] [--open|--send] [--unleased] [--forecast 0..100]
 
 For scored assignments, set PBQP_DESK_URL and run tools/pbqp.sh login.
 Without a Desk URL, next and take are local practice and earn no points.
+--hard prefers harder available work; --level is strict. --kind cut selects a reduction.
+--proof-of needs a configured Desk and the checked bytes already in this clone.
+It shares a unit only after each live holder's 30-minute head start; no extra capacity.
 Remote next and take also accept --another and --model MODEL.
 tools/pbqp.sh lease ID | beat ID | release ID REASON  (ID = lease ID or local unit ID)
 tools/pbqp.sh leaderboard
+tools/pbqp.sh profile {x|linkedin} --set HANDLE | --clear  (public attribution; old copies may remain)
 
 Start from the current target branch. A new reduction takes the first locally free
 number (1–999). Repeating take --reduce resumes the saved file for that unit.
-check UNIT uses the last mode selected for that unit. After a successful check,
-commit the one proof file and push your branch to your own GitHub fork with tracking.
-submit uses gh and the saved Desk assignment. Its default is a read-only preflight.
-Add --open to create the PR. A matching existing PR returns its URL.
-Renew with beat UNIT while working. After verifying the final PR head, run
-release UNIT submitted. Commit, push and merge are manual. Upstream's value
-and search workflows are unavailable in this CLI.
+check UNIT uses the last selected mode. Keep renewing with beat UNIT while working.
+submit UNIT --send publishes only your checked file on a branch of your fork,
+renews the lease, opens the PR and hands the unit back. Retry after a lost reply.
+For an already published branch, submit previews the PR; --open creates it.
+Use --unleased for zero proof points. Optional on release or scored submission:
+--forecast NN gives your percent probability of P = BQP (one award per rolling hour).
+Integer claims use canonical ASCII decimals 0–9999.
+Each search unit leases one frozen [lo,hi) range. A found claim proves one code;
+an exhausted proof excludes every code in the range. To release with a run report,
+use release UNIT exhausted PROGRAM_SHA256 (lowercase hex). The Desk records this
+as self-reported evidence; a formal result requires a checked Lean file.
 USAGE
 }
 
@@ -95,7 +106,7 @@ case "$cmd" in
   -h|--help|help) usage ;;
   setup) cmd_setup "$@" ;;
   list) cmd_list "$@" ;;
-  login|lease|beat|release|leaderboard|next|take|check|submit)
+  login|lease|beat|release|leaderboard|profile|next|take|value|search|check|tidy|submit)
     exec python3 -I "$ROOT/tools/desk_client.py" "$cmd" "$@" ;;
   *) usage; exit 1 ;;
 esac

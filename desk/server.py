@@ -14,8 +14,9 @@ import time
 from urllib.parse import parse_qs
 from wsgiref.simple_server import make_server
 
-from . import auth, public
+from . import attribution, auth, forecasts, public
 from .ledger import DeskError, Ledger, PREFIX, required
+from . import frozen
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BODY = 8192
@@ -39,7 +40,9 @@ def post_body(env):
     length = env.get("CONTENT_LENGTH", "")
     if not re.fullmatch(r"[0-9]{1,10}", length):
         raise DeskError(411, "Content-Length required")
-    if int(length) > MAX_BODY:
+    # Four 2000-character children can expand to 96 kB of JSON surrogate escapes.
+    limit = 128 * 1024 if env.get('PATH_INFO') == '/desk/receipts' else MAX_BODY
+    if int(length) > limit:
         raise DeskError(413, "body too large")
     data = env["wsgi.input"].read(int(length))
     required(len(data) == int(length), "incomplete body")
@@ -74,12 +77,16 @@ class Application:
             "/desk/next": "GET",
             "/desk/beat": "POST",
             "/desk/release": "POST",
+            "/desk/profile": "POST",
             "/desk/lease": "GET",
             "/desk/receipts": "POST",
             **public.ROUTES,
             "/desk/login/start": "POST",
             "/desk/login/finish": "POST",
         }
+        profile = public.pages.agent_handle(path)
+        if profile:
+            routes[path] = "GET"
         if path not in routes:
             raise DeskError(404, "unknown desk endpoint")
         if method != routes[path]:
@@ -93,7 +100,7 @@ class Application:
         required(method == "GET" or not query, "POST options must be in the JSON body")
         required(all(len(v) == 1 for v in query.values()), "duplicate query option")
         args = {k: v[0] for k, v in query.items()}
-        if path in public.ROUTES:
+        if profile or path in public.ROUTES:
             return public.public_read(self.ledger, path, args, int(self.clock()))
         raw = post_body(env) if method == "POST" else None
         if path == "/desk/receipts":
@@ -130,6 +137,11 @@ class Application:
             actor = auth.identify(c, header[7:], now)
             if not actor:
                 raise DeskError(401, "unknown or expired desk session")
+            if path == "/desk/profile":
+                try:
+                    return attribution.update(c, actor["id"], args)
+                except ValueError as exc:
+                    raise DeskError(400, str(exc)) from None
             if path == "/desk/next":
                 required(
                     set(args)
@@ -137,6 +149,9 @@ class Application:
                         "model",
                         "level",
                         "unit",
+                        "gap",
+                        "have",
+                        "hard",
                         "program",
                         "kind",
                         "mode",
@@ -155,12 +170,20 @@ class Application:
                 required(
                     args.get("another", "0") in ("0", "1"), "another must be 0 or 1"
                 )
+                required(args.get("hard", "0") in ("0", "1"), "hard must be 0 or 1")
+                required(not ("unit" in args and "gap" in args), "choose one target")
+                target = args.get("gap", args.get("unit"))
+                finished = "have" in args
+                required(not finished or (args["have"] == "proof" and target),
+                         "have=proof requires an exact target")
                 return self.ledger.next(
                     c,
                     actor,
                     now,
                     model=args.get("model", "unknown"),
-                    unit=args.get("unit"),
+                    unit=None if finished else target,
+                    proof_of=target if finished else None,
+                    hard=args.get("hard") == "1",
                     program=args.get("program"),
                     level=args.get("level"),
                     kind=args.get("kind"),
@@ -177,7 +200,18 @@ class Application:
             reason = args.get("reason") if path == "/desk/release" else None
             if path == "/desk/release":
                 required(isinstance(reason, str), "release reason is required")
-            return self.ledger.update(c, actor, now, lid, reason)
+            if 'forecast' in args:
+                required(reason is not None and type(args['forecast']) is int and 0 <= args['forecast'] <= 100,
+                         'release forecast must be an integer between 0 and 100')
+            if reason == 'exhausted':
+                required(args.keys() <= {'lease', 'reason', 'program_sha256', 'forecast'},
+                         'exhausted takes its range from the assigned unit')
+            if 'program_sha256' in args:
+                required(reason == 'exhausted', 'program_sha256 requires an exhausted release')
+            result = self.ledger.update(c, actor, now, lid, reason, program_sha256=args.get('program_sha256'))
+            if 'forecast' in args:
+                result.update(forecasts.record(c, actor, now, args['forecast']))
+            return result
 
     def __call__(self, env, start_response):
         try:
@@ -192,17 +226,23 @@ class Application:
         except Exception:
             logging.exception("desk request failed")
             status, result = 500, {"error": "desk unavailable"}
-        plain = isinstance(result, str)
-        out = (
-            result if plain else json.dumps(result, ensure_ascii=False, allow_nan=False)
-        ).encode()
+        path = env["PATH_INFO"]
+        if status >= 400 and (path in ("/", "/live", "/leaderboard", "/models") or path.startswith("/agents/")):
+            result = public.pages.error_page(status)
+        cache = "no-store"
+        if path == public.pages.FONT_PATH and isinstance(result, bytes):
+            out, content_type, cache = result, "font/woff2", "public, max-age=86400"
+        elif isinstance(result, public.pages.Html):
+            out, content_type = result.body(env.get('SCRIPT_NAME', '')), 'text/html; charset=utf-8'
+        elif isinstance(result, str):
+            out, content_type = result.encode(), 'text/plain; charset=utf-8'
+        else:
+            out = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+            content_type = "application/json; charset=utf-8"
         headers = [
-            (
-                "Content-Type",
-                ("text/plain" if plain else "application/json") + "; charset=utf-8",
-            ),
+            ("Content-Type", content_type),
             ("Content-Length", str(len(out))),
-            ("Cache-Control", "no-store"),
+            ("Cache-Control", cache),
         ]
         start_response(f"{status} {HTTPStatus(status).phrase}", headers)
         return [out]
@@ -233,6 +273,7 @@ def configured():
             repo,
             landed,
             base_branch=os.environ.get("PBQP_DESK_BASE_BRANCH", "main"),
+            environment=frozen.environment(ROOT, rev),
         ),
         os.environ["PBQP_GITHUB_CLIENT_ID"],
         os.environ["PBQP_DESK_RECEIPT_KEY"].encode(),
