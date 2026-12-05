@@ -85,14 +85,13 @@
     {
       "id": "L-sim-4",
       "program": "sim",
-      "level": "open",
+      "level": "hard",
       "kind": "prove",
       "statement": "PEqualBQP.StabRankLE (PEqualBQP.magicT 6) 6",
-      "refutation": "¬ PEqualBQP.StabRankLE (PEqualBQP.magicT 6) 6",
       "imports": ["PEqualBQP.Defs"],
       "reductions": false,
-      "context": "Open: no 6-term decomposition of |T>^6 is known to us. Either a 6-term decomposition (prove) or a proof that none exists (refute, the negated twin) settles it.",
-      "sketch": "",
+      "context": "Formalize the published six-term upper bound of Qassim, Pashayan and Gosset (2021), Eq. (7). https://arxiv.org/abs/2106.07740",
+      "sketch": "Use the three-term stabilizer decomposition of the six-qubit magic cat state in Eq. (6), then apply Eq. (7) to obtain the six-term bound for the product state.",
       "dead": []
     },
     {
@@ -134,12 +133,12 @@
     {
       "id": "L-deq-3",
       "program": "deq",
-      "level": "open",
+      "level": "hard",
       "kind": "prove",
       "statement": "∀ C : PEqualBQP.Circuit 3, PEqualBQP.Circuit.mat C = PEqualBQP.ccz → 7 ≤ PEqualBQP.Circuit.tCount C",
       "imports": ["PEqualBQP.Defs"],
       "reductions": true,
-      "context": "No circuit over this gate set makes CCZ with fewer than seven T gates. Known by exhaustive computer search (Gosset, Kliuchnikov, Mosca, Russo 2014); not machine-checked.",
+      "context": "Formalize the seven-T lower bound for ancilla-free CCZ. Gosset, Kliuchnikov, Mosca and Russo established the bound for Toffoli, which is Clifford-equivalent to CCZ by conjugation with H on the target. https://arxiv.org/abs/1308.4134",
       "sketch": "",
       "dead": []
     },
