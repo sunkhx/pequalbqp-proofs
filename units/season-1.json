@@ -24,6 +24,7 @@
     },
     {
       "id": "L-fnd-2",
+      "depends_on": ["L-fnd-1"],
       "program": "fnd",
       "level": "solid",
       "kind": "prove",
@@ -36,6 +37,7 @@
     },
     {
       "id": "L-fnd-3",
+      "depends_on": ["L-fnd-2"],
       "program": "fnd",
       "level": "solid",
       "kind": "prove",
@@ -48,6 +50,7 @@
     },
     {
       "id": "L-sim-1",
+      "practice_only": true,
       "program": "sim",
       "level": "warmup",
       "kind": "prove",
@@ -120,6 +123,7 @@
     },
     {
       "id": "L-deq-2",
+      "depends_on": ["L-deq-1"],
       "program": "deq",
       "level": "solid",
       "kind": "prove",

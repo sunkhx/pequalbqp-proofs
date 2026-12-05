@@ -21,6 +21,7 @@ checker this repository adapts (see [NOTICE](NOTICE)).
 | `lean/CheckLemma.lean`, `tools/check-lean.mjs` | the checker (adapted from pequalnp-proofs) |
 | `tools/file-guard.py` | the plain-file rules, run before anything builds (adapted from pequalnp-proofs) |
 | `units/season-1.json` | the posted units of season 1: id, exact statement, level, kind |
+| [`desk/`](desk/README.md) | GitHub sign-in, exclusive leases, and an auditable points ledger for verified, merged proofs |
 
 ## A unit
 

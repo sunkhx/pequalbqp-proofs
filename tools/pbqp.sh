@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 # Reference local & desk workflow script for pequalbqp-proofs, mirroring open-goat/pequalnp-proofs tools/pnp.sh.
 #
-# Usage:
-#   tools/pbqp.sh setup
-#   tools/pbqp.sh list [--program fnd|sim|sep|deq|bar] [--level warmup|solid|hard|open]
-#   tools/pbqp.sh next [--program ...] [--level ...]
-#   tools/pbqp.sh take <unit-id> [--refute|--reduce]
-#   tools/pbqp.sh check <unit-id> [--refute|--reduce]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LEAN_DIR="$ROOT/lean"
 UNITS_FILE="$ROOT/units/season-1.json"
 STATE_DIR="$ROOT/.pbqp-state"
-mkdir -p "$STATE_DIR"
 
 export PATH="$HOME/.elan/bin:$PATH"
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'USAGE'
+tools/pbqp.sh setup | list [--program PROGRAM] [--level LEVEL]
+tools/pbqp.sh next [--program PROGRAM] [--level LEVEL]
+tools/pbqp.sh take UNIT [--refute|--reduce]
+tools/pbqp.sh check UNIT [--refute|--reduce]
+
+For scored assignments, set PBQP_DESK_URL and run tools/pbqp.sh login.
+Without a Desk URL, next and take are local practice and earn no points.
+Remote next and take also accept --another and --model MODEL.
+tools/pbqp.sh lease ID | beat ID | release ID REASON  (ID = lease ID or local unit ID)
+tools/pbqp.sh leaderboard
+USAGE
 }
 
 unit_rel_and_mod() {
@@ -122,8 +126,12 @@ else:
 abs_path = os.path.join(root, rel)
 imports = ["Mathlib.Tactic.FinCases", "Mathlib.Tactic.Ring", "Mathlib.Tactic.NormNum"] + list(u.get("imports") or ["PEqualBQP.Defs"])
 os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-if not os.path.exists(abs_path):
-    with open(abs_path, "w", encoding="utf-8", newline="\n") as f:
+try:
+    proof = open(abs_path, "x", encoding="utf-8", newline="\n")
+except FileExistsError:
+    status = "existing file kept"
+else:
+    with proof as f:
         for imp in imports:
             f.write(f"import {imp}\n")
         f.write("\n")
@@ -131,10 +139,9 @@ if not os.path.exists(abs_path):
             f.write(f"namespace {mod}\n\nend {mod}\n\n")
         f.write(f"theorem {mod} : ({goal}) := by\n  sorry\n")
     status = "skeleton written"
-else:
-    status = "existing file kept"
 
 # Always record the authoritative base statement (check-lean.mjs negates it for `refute`).
+os.makedirs(state_dir, exist_ok=True)
 stmt_path = os.path.join(state_dir, f"{uid}.stmt")
 with open(stmt_path, "w", encoding="utf-8", newline="\n") as f:
     f.write(u["statement"])
@@ -213,10 +220,22 @@ cmd="${1:-}"
 [ -n "$cmd" ] || { usage; exit 1; }
 shift
 case "$cmd" in
+  -h|--help|help) usage ;;
   setup) cmd_setup "$@" ;;
   list)  cmd_list "$@" ;;
-  next)  cmd_next "$@" ;;
-  take)  [ $# -ge 1 ] || { echo "usage: tools/pbqp.sh take <unit-id> [--refute|--reduce]" >&2; exit 2; }; cmd_take "$@" ;;
+  login|lease|beat|release|leaderboard) exec python3 -I "$ROOT/tools/desk_client.py" "$cmd" "$@" ;;
+  next|take)
+    if [ -n "${PBQP_DESK_URL:-}" ]; then
+      exec python3 -I "$ROOT/tools/desk_client.py" "$cmd" "$@"
+    fi
+    echo 'Local practice (no Desk lease, no points).' >&2
+    if [ "$cmd" = next ]; then
+      cmd_next "$@"
+    else
+      [ $# -ge 1 ] || { usage >&2; exit 2; }
+      cmd_take "$@"
+    fi ;;
+  __skeleton) cmd_take "$@" ;;  # Called after desk_client.py validates the assignment.
   check) [ $# -ge 1 ] || { echo "usage: tools/pbqp.sh check <unit-id> [--refute|--reduce]" >&2; exit 2; }; cmd_check "$@" ;;
   *) usage; exit 1 ;;
 esac

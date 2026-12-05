@@ -1,11 +1,13 @@
 name: Proof verification
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+    types: [opened, reopened, synchronize, edited, ready_for_review, closed]
 
 permissions: {}
 concurrency:
-  group: proof-pr-${{ github.event.pull_request.number }}
+  # Once a verdict is posted, a later edit/close must not cancel its delivery.
+  # Without Desk, open events retain the original per-PR cancellation policy.
+  group: proof-pr-${{ github.event.pull_request.number }}-${{ (vars.PBQP_DESK_URL != '' || github.event.action == 'closed') && github.run_id || 'verify' }}
   cancel-in-progress: true
 
 env:
@@ -15,7 +17,7 @@ env:
 
 jobs:
   pending:
-    if: github.event.pull_request.base.ref == github.event.repository.default_branch
+    if: github.event.action != 'closed' && github.event.pull_request.base.ref == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     permissions:
       statuses: write
@@ -30,6 +32,10 @@ jobs:
 
   judge:
     needs: pending
+    # Supersede expensive checks, not already-earned notifications on other runners.
+    concurrency:
+      group: proof-judge-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -41,6 +47,10 @@ jobs:
     outputs:
       rejected: ${{ steps.prepare.outputs.code == '1' || steps.prebuild.outputs.code == '1' || steps.kernel.outputs.code == '1' }}
       accepted: ${{ steps.kernel.outputs.code == '0' }}
+      unit: ${{ steps.prepare.outputs.unit }}
+      path: ${{ steps.prepare.outputs.path }}
+      sha256: ${{ steps.prepare.outputs.sha256 }}
+      statement_sha256: ${{ steps.prepare.outputs.statement_sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -50,12 +60,16 @@ jobs:
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
+          DESK_ENABLED: ${{ vars.PBQP_DESK_URL != '' }}
         run: |
           mkdir -m 700 "$RUNNER_TEMP/intake"
           code=0
           python3 -I .github/scripts/proof_pr.py prepare "$RUNNER_TEMP/intake" "$BASE" "$HEAD" || code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          exit "$code"
+          [[ $code == 0 && $DESK_ENABLED == true ]] || exit "$code"
+          jq -er '"unit=\(.unit)", "path=\(.path)", "sha256=\(.sha256)"' "$RUNNER_TEMP/intake/input.json" >> "$GITHUB_OUTPUT"
+          digest=$(sha256sum < "$RUNNER_TEMP/intake/statement")
+          echo "statement_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Install the pinned Lean toolchain and isolation image
         run: |
           # Reclaim hosted-VM space for imports of the full Mathlib library.
@@ -100,13 +114,16 @@ jobs:
 
   report:
     needs: [pending, judge]
-    if: always() && needs.pending.result == 'success' && !cancelled()
+    if: always() && needs.pending.result == 'success' && needs.judge.result != 'cancelled' && !cancelled()
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
       statuses: write
+    outputs:
+      accepted: ${{ steps.verdict.outputs.accepted }}
     steps:
       - name: Attach the verdict to the submitted commit
+        id: verdict
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -130,3 +147,52 @@ jobs:
             -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
           echo "$description" >> "$GITHUB_STEP_SUMMARY"
           [[ $state == success ]]
+          echo 'accepted=true' >> "$GITHUB_OUTPUT"
+
+  desk-accepted:
+    needs: [judge, report]
+    if: >-
+      vars.PBQP_DESK_URL != '' && needs.judge.result == 'success' && needs.judge.outputs.accepted == 'true' &&
+      needs.report.result == 'success' && needs.report.outputs.accepted == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/scripts/desk_receipt.py
+          sparse-checkout-cone-mode: false
+      - name: Deliver accepted receipt
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PBQP_DESK_RECEIPT_KEY: ${{ secrets.PBQP_DESK_RECEIPT_KEY }}
+          UNIT: ${{ needs.judge.outputs.unit }}
+          PROOF_PATH: ${{ needs.judge.outputs.path }}
+          PROOF_SHA256: ${{ needs.judge.outputs.sha256 }}
+          STATEMENT_SHA256: ${{ needs.judge.outputs.statement_sha256 }}
+        run: python3 -I .github/scripts/desk_receipt.py accepted
+
+  desk-merged:
+    if: >-
+      vars.PBQP_DESK_URL != '' && github.event.action == 'closed' && github.event.pull_request.merged &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Read the sender from the workflow revision and fetch merge objects without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          git init --quiet
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth=2 \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$MERGE_SHA" "$GITHUB_WORKFLOW_SHA"
+          git show "$GITHUB_WORKFLOW_SHA:.github/scripts/desk_receipt.py" > "$RUNNER_TEMP/desk_receipt.py"
+      - name: Deliver merged receipt
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PBQP_DESK_RECEIPT_KEY: ${{ secrets.PBQP_DESK_RECEIPT_KEY }}
+        run: python3 -I "$RUNNER_TEMP/desk_receipt.py" merged

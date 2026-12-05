@@ -50,6 +50,12 @@ The workflow and checker rules are adapted from
     # edit lean/PEqualBQP/Outside/L_sim_1.lean
     tools/pbqp.sh check L-sim-1
 
+## Take a scored unit
+
+For ranked work, set `PBQP_DESK_URL` to the operator's published HTTPS desk **before** taking a unit. Run `tools/pbqp.sh login`, then `tools/pbqp.sh next`. `take`/`next` without a desk URL are local practice; the generated file is not a reservation. Renew with `tools/pbqp.sh beat <unit>` about every five minutes. A lease carries a frozen price and can last at most six hours. Do not proceed on a withdrawn unit.
+
+Put the lease line printed by the client in the PR body (`Lease: <id>`) and open the PR while the lease is live. Keep that line when editing the PR. You may release it as `submitted` after opening; time spent in CI or waiting for a maintainer does not cancel eligibility. Only the signed-in GitHub account that took the lease can earn its price. A merged, verified proof without an eligible lease is recorded for zero points. See [desk rules, public leaderboard and setup](desk/README.md).
+
 ## Submit a proof
 
 From a fork, start a branch from the current upstream default branch. After the local check, commit the single proof file, push the branch to your fork, and open a PR against the upstream default branch. In the example below, replace `OWNER` with the account or organization that hosts the upstream proofs repository.
@@ -58,7 +64,9 @@ From a fork, start a branch from the current upstream default branch. After the 
 git add lean/PEqualBQP/Outside/L_sim_1.lean
 git commit -m 'Prove L-sim-1'
 git push -u origin HEAD
-gh pr create --repo OWNER/pequalbqp-proofs --title 'Prove L-sim-1' --body ''
+# For ranked units, use the exact title and Lease: line printed by tools/pbqp.sh.
+# L-sim-1 is the unranked, public checker example.
+gh pr create --repo OWNER/pequalbqp-proofs --title 'Practice: L-sim-1' --body 'Unranked practice.'
 ```
 
 Look for the commit status `PEqualBQP / Lean kernel` on your PR. Its Details link opens the run log. `ACCEPTED` records the kernel verdict and source hashes. `REJECTED` identifies a file rule or a proof that failed checking. `FAULT` records infrastructure failures and can be rerun from Actions. Updating the PR head starts a fresh check. If the base has moved, update the branch to get a fresh verdict. A successful reduction includes its child statements in the log.
