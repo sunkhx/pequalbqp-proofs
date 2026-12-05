@@ -79,10 +79,18 @@ jobs:
           outputs="$RUNNER_TEMP/lean-outputs"
           mkdir "$outputs"
           sudo mount -t tmpfs -o size=512m,nosuid,nodev tmpfs "$outputs"
+          # Mathlib cache archives unpack with owner-only modes. The sandbox
+          # compiles as nobody, not the prebuild account. Expose only trusted
+          # public build inputs; the repository bind mount remains read-only.
+          chmod -R a+rX lean/.lake
           for kind in lib/lean ir; do
             mkdir -p "lean/.lake/build/$kind/PEqualBQP/Outside"
             sudo install -d -m 755 -o 65534 -g 65534 "$outputs/$kind"
           done
+          # Exercise the exact sandbox identity before any PR source is installed.
+          # A dependency or mount error is infrastructure, never a rejected proof.
+          PBQP_BASE="$PWD" PBQP_TC="$(dirname "$(dirname "$tc")")" PBQP_OUTPUTS="$outputs" \
+            .github/scripts/sandbox-lake.sh build --no-build +PEqualBQP.Defs
           code=0
           env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 PBQP_BASE="$PWD" PBQP_TC="$(dirname "$(dirname "$tc")")" \
             PBQP_IMAGE="$PBQP_IMAGE" PBQP_OUTPUTS="$outputs" PEQUALBQP_REAL_LAKE="$PWD/.github/scripts/sandbox-lake.sh" \
