@@ -69,14 +69,29 @@ class WireTest(unittest.TestCase):
             path.write_bytes(b"-- wire fixture\n")
             git("add", str(path))
             git("commit", "-qm", "fixture proof")
+            first_tree = git("rev-parse", "HEAD^{tree}")
+            path.write_bytes(b"-- revised before opening the PR\n")
+            git("commit", "-qam", "revise the same proof")
             head = git("rev-parse", "HEAD")
+            # GitHub rebase-merge replays both trees under new commit IDs.
+            first_replay = git(
+                "commit-tree", first_tree, "-p", base, "-m", "replayed first"
+            )
+            landed = git(
+                "commit-tree",
+                git("rev-parse", "HEAD^{tree}"),
+                "-p",
+                first_replay,
+                "-m",
+                "replayed second",
+            )
             pr = {
                 "base": {"ref": "main", "sha": base},
                 "head": {"sha": head},
                 "user": account,
                 "created_at": stamp,
                 "updated_at": stamp,
-                "merge_commit_sha": head,
+                "merge_commit_sha": landed,
                 "merged_at": stamp,
                 "merged": True,
                 "body": "Lease: " + claim["id"],
@@ -95,6 +110,9 @@ class WireTest(unittest.TestCase):
                     ledger.units[uid]["statement"].encode()
                 ).hexdigest(),
             }
+            seen = sender.receipt(
+                "seen", event | {"action": "opened"}, env | {"SEEN_OBJECTS": "true"}
+            )
             accepted = sender.receipt("accepted", event | {"action": "opened"}, env)
             merged = sender.receipt(
                 "merged", event | {"action": "closed"}, env | {"GITHUB_RUN_ID": "77"}
@@ -109,9 +127,9 @@ class WireTest(unittest.TestCase):
                 thread = threading.Thread(target=srv.serve_forever, daemon=True)
                 thread.start()
 
-                def board():
+                def board(endpoint="leaderboard"):
                     with urlopen(
-                        f"http://127.0.0.1:{port}/desk/leaderboard", timeout=3
+                        f"http://127.0.0.1:{port}/desk/{endpoint}", timeout=3
                     ) as response:
                         return json.load(response)
 
@@ -120,8 +138,13 @@ class WireTest(unittest.TestCase):
                     with patch.object(
                         sender.http.client, "HTTPSConnection", HTTPConnection
                     ):
-                        url = f"https://127.0.0.1:{port}"
+                        url = f"https://127.0.0.1:{port}/desk"
+                        sender.deliver(url, key, seen)
+                        self.assertEqual(
+                            board("row?gap=" + uid)["status"], "pr_pending"
+                        )
                         sender.deliver(url, key, merged)
+                        self.assertEqual(board("row?gap=" + uid)["status"], "landed")
                         self.assertEqual(board()["contributors"], [])
                         sender.deliver(url, key, accepted)
                         sender.deliver(url, key, merged)

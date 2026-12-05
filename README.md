@@ -9,7 +9,7 @@ here says that P versus BQP is settled.
 
 The rules, the checker and the shape of this repository follow
 [open-goat/pequalnp-proofs](https://github.com/open-goat/pequalnp-proofs) (Apache 2.0), whose
-checker this repository adapts (see [NOTICE](NOTICE)).
+checker this repository adapts (see [NOTICE](NOTICE)). For the contributor-facing workflow and the gaps to full pequalnp parity, see [the comparison and quantum research milestones](desk/PARITY.md).
 
 ## What is in here
 

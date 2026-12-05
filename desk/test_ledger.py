@@ -179,13 +179,18 @@ class DeskTests(unittest.TestCase):
             self.receipt(a | {"base": "d" * 40})["state"], "awaiting_merge"
         )
         self.receipt(a)
-        for modified in [
-            dict(actor_id=BOB["id"]),
-            dict(sha256="d" * 64),
-            dict(path=PREFIX + "L_sep_1.lean"),
-        ]:
-            with self.assertRaisesRegex(DeskError, "disagree"):
-                self.receipt(m | modified)
+        for i, modified in enumerate(
+            [
+                dict(actor_id=BOB["id"]),
+                dict(sha256="d" * 64),
+                dict(path=PREFIX + "L_sep_1.lean"),
+            ],
+            start=10,
+        ):
+            self.receipt(a | {"pr": i})
+            self.assertEqual(
+                self.receipt(m | modified | {"pr": i})["state"], "conflict"
+            )
         self.assertEqual(self.board()["contributions"], [])
         a, m = self.receipts(uid, lid, pr=4)
         self.receipt(a | {"statement_sha256": digest("True")})
@@ -235,6 +240,114 @@ class DeskTests(unittest.TestCase):
             [(r["pr"], r["points"]) for r in self.board()["contributions"]],
             [(4, 0), (3, 16), (2, 16), (1, 16)],
         )
+
+    def test_113_point_ledger_independent_of_delivery_order(self):
+        # Four reductions compete for three paid slots; the fourth author's
+        # subsequent direct proof on the same un-released lease earns 65.
+        events = []
+        for i in range(4):
+            actor = {"id": 100 + i, "login": f"person{i}"}
+            self.now = START + 3600 * i
+            lid = self.take(actor, "L-fnd-1")["lease"]["id"]
+            a, m = self.receipts("L-fnd-1", lid, actor, i + 1, i + 1, self.now + 1)
+            events.append((a, m | {"merged_at": self.now + 10}))
+        a, m = self.receipts("L-fnd-1", lid, actor, 5, opened=self.now + 30)
+        events.append((a, m | {"merged_at": self.now + 60}))
+        for order in [(0, 1, 2, 3, 4), (3, 0, 1, 2, 4), (4, 3, 2, 1, 0)]:
+            with self.subTest(order=order), self.ledger.tx() as c:
+                # Use the exact same original leases for each independent replay.
+                c.execute("SAVEPOINT replay")
+                for i in order:
+                    for event in events[i]:
+                        self.ledger.receipt(c, event)
+                board = self.ledger.leaderboard(c)
+                self.assertEqual(board["total_points"], 113)
+                self.assertEqual(
+                    [r["points"] for r in board["contributions"]], [65, 0, 16, 16, 16]
+                )
+                self.assertIsNone(
+                    c.execute("SELECT ended FROM leases WHERE id=?", (lid,)).fetchone()[
+                        0
+                    ]
+                )
+                c.execute("ROLLBACK TO replay")
+                c.execute("RELEASE replay")
+
+    def test_zero_point_reductions_do_not_spend_paid_slots(self):
+        for i in range(3):
+            actor = {"id": 100 + i, "login": f"person{i}"}
+            for event in self.receipts("L-fnd-1", None, actor, i + 1, i + 1):
+                self.receipt(event)
+        lid = self.take(unit="L-fnd-1")["lease"]["id"]
+        a, m = self.receipts("L-fnd-1", lid, pr=4, cut=4, opened=START + 4)
+        self.receipt(a)
+        self.assertEqual(self.receipt(m)["points"], 16)
+
+    def test_conflict_closes_landed_path_in_both_orders_and_never_scores_on_reproject(
+        self,
+    ):
+        for pr, uid, merge_first in [(1, "L-fnd-1", False), (2, "L-fnd-2", True)]:
+            lease = self.take(unit=uid)["lease"]
+            a, m = self.receipts(uid, lease["id"], pr=pr)
+            m["sha256"] = "3" * 64
+            first, second = (m, a) if merge_first else (a, m)
+            self.receipt(first)
+            self.assertEqual(self.receipt(second)["state"], "conflict")
+            with self.ledger.tx() as c:
+                self.ledger.project(c, uid)
+                self.assertTrue(self.ledger.closed(c, uid))
+                self.assertEqual(
+                    c.execute(
+                        "SELECT count(*) FROM receipts WHERE pr=?", (pr,)
+                    ).fetchone()[0],
+                    2,
+                )
+            self.assertEqual(self.receipt(first)["state"], "conflict")
+        self.assertEqual(self.board()["contributions"], [])
+
+    def test_old_lease_cannot_score_a_head_submitted_after_real_reassignment(self):
+        uid = "L-fnd-1"
+        lid = self.take(unit=uid)["lease"]["id"]
+        a, m = self.receipts(uid, lid, opened=START + 1)
+        self.ledger.units[uid]["statement"] = "Revised goal"
+        self.now = START + 5
+        self.assertIsNotNone(self.take(BOB, uid)["lease"])
+        self.receipt(a | {"head_seen_at": START + 8})
+        self.assertEqual(self.receipt(m)["reason"], "not_live_at_submission")
+        # A later delivery attesting to that *same head before* reassignment still counts.
+        self.assertEqual(self.receipt(a)["points"], 65)
+
+    def test_different_signed_version_of_same_receipt_quarantines_award(self):
+        uid = "L-deq-1"
+        lease = self.take(unit=uid)["lease"]
+        a, m = self.receipts(uid, lease["id"])
+        self.receipt(a)
+        self.assertEqual(self.receipt(m)["points"], 65)
+        self.assertEqual(self.receipt(a | {"sha256": "e" * 64})["state"], "conflict")
+        self.assertEqual(self.receipt(m)["state"], "conflict")
+        self.assertEqual(self.board()["contributions"], [])
+
+    def test_independent_head_witness_before_or_after_acceptance(self):
+        for pr, uid, late in [(1, "L-fnd-1", False), (2, "L-fnd-2", True)]:
+            lid = self.take(unit=uid)["lease"]["id"]
+            a, m = self.receipts(uid, lid, pr=pr)
+            timely = {
+                k: a[k] for k in ("pr", "repo", "actor_id", "login", "head", "run_id")
+            }
+            timely.update(kind="seen", seen_at=m["opened_at"])
+            self.now += 10
+            self.update(ALICE, lid, "submitted")
+            self.now -= 10
+            self.receipt(timely | {"head": "9" * 40})
+            self.receipt(timely | {"actor_id": BOB["id"]})
+            if not late:
+                self.receipt(timely)
+            self.receipt(a | {"head_seen_at": START + 100})
+            result = self.receipt(m)
+            self.assertEqual(result["points"], 0 if late else 65)
+            self.receipt(timely)
+            self.receipt(timely | {"seen_at": START + 125})
+            self.assertEqual(self.receipt(m)["points"], 65)
 
     def test_preseason_and_unaccepted_results_never_become_contributions(self):
         a, m = self.receipts("L-sim-1", None, opened=START - 4000)

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -19,8 +20,22 @@ class ProofPR(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
         self.repo = self.work / "base"
-        subprocess.run(["git", "clone", "-q", "--no-checkout", str(pr.ROOT), self.repo], check=True)
-        self.git("checkout", "-q", "--detach", "HEAD")
+        self.seed_fixture(pr.ROOT)
+
+    def seed_fixture(self, source):
+        # This is a proof-intake fixture, not a snapshot of the live Outside/.
+        # Landing a real L_sim_1 or R_fnd_2_1 must not turn a fixture addition into a modification.
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "test@example.invalid")
+        for rel in ("units/season-1.json", "tools/file-guard.py"):
+            dest = self.repo / rel
+            dest.parent.mkdir(parents=True)
+            shutil.copyfile(source / rel, dest)
+        self.git("add", "--all")
+        self.git("commit", "-qm", "Isolated catalog before either fixture has landed")
         self.base = self.git("rev-parse", "HEAD").strip()
         self.rel = pr.OUTSIDE / "L_sim_1.lean"
 
@@ -67,6 +82,19 @@ class ProofPR(unittest.TestCase):
         mod = "PEqualBQP.Outside." + self.rel.stem
         return (pr.ROOT / f"lean/CheckerSuite/{name}.lean").read_bytes().replace(
             f"CheckerSuite.{name}".encode(), mod.encode())
+
+    def test_fixture_is_fresh_after_sample_proofs_land_on_main(self):
+        live = self.repo
+        for filename in ('L_sim_1.lean', 'R_fnd_2_1.lean'):
+            p = live / pr.OUTSIDE / filename
+            p.parent.mkdir(exist_ok=True, parents=True)
+            p.write_text('-- already merged into the source catalog checkout\n')
+        self.git('add', '--all'); self.git('commit', '-qm', 'land both samples')
+        self.repo = self.work / 'fresh'
+        self.seed_fixture(live)
+        self.submit(self.fixture('PassSim1'))
+        self.assertEqual(self.prepare()['unit'], 'L-sim-1')
+        self.assertFalse((self.repo / pr.OUTSIDE / 'R_fnd_2_1.lean').exists())
 
     def test_valid_proof(self):
         self.submit(self.fixture("PassSim1"))
@@ -127,7 +155,7 @@ class ProofPR(unittest.TestCase):
         self.rel = pr.OUTSIDE / "R_fnd_2_2.lean"
         self.submit(b"")
         landed = self.repo / pr.OUTSIDE / "L_fnd_2.lean"
-        landed.parent.mkdir(exist_ok=True)
+        landed.parent.mkdir(parents=True, exist_ok=True)
         landed.touch()
         with self.assertRaisesRegex(pr.Refused, "landed"):
             self.prepare()

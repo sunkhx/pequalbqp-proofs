@@ -1,6 +1,5 @@
 """Proof desk WSGI application. Run python -m desk.server behind an HTTPS proxy."""
 
-from contextlib import closing
 from hashlib import sha256
 import hmac
 from http import HTTPStatus
@@ -15,7 +14,7 @@ import time
 from urllib.parse import parse_qs
 from wsgiref.simple_server import make_server
 
-from . import auth
+from . import auth, public
 from .ledger import DeskError, Ledger, PREFIX, required
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,7 +76,7 @@ class Application:
             "/desk/release": "POST",
             "/desk/lease": "GET",
             "/desk/receipts": "POST",
-            "/desk/leaderboard": "GET",
+            **public.ROUTES,
             "/desk/login/start": "POST",
             "/desk/login/finish": "POST",
         }
@@ -94,15 +93,17 @@ class Application:
         required(method == "GET" or not query, "POST options must be in the JSON body")
         required(all(len(v) == 1 for v in query.values()), "duplicate query option")
         args = {k: v[0] for k, v in query.items()}
-        now = int(self.clock())
-        if path == "/desk/leaderboard":
-            with closing(self.ledger.connect()) as c:
-                return self.ledger.leaderboard(c)
+        if path in public.ROUTES:
+            return public.public_read(self.ledger, path, args, int(self.clock()))
         raw = post_body(env) if method == "POST" else None
         if path == "/desk/receipts":
-            signed(raw, env, self.key, now)
+            signed(raw, env, self.key, int(self.clock()))
+            event = fields(raw)
             with self.ledger.tx() as c:
-                return self.ledger.receipt(c, fields(raw))
+                result = self.ledger.receipt(c, event)
+            if result["state"] == "conflict":
+                raise DeskError(409, "conflicting receipt", **result)
+            return result
         if raw is not None:
             body = fields(raw)
             required(not (args.keys() & body.keys()), "option in both body and URL")
@@ -117,13 +118,15 @@ class Application:
             identity = auth.finish(self.client_id, code)
             with self.ledger.tx() as c:
                 return {
-                    "token": auth.mint(c, identity, now),
+                    "token": auth.mint(c, identity, int(self.clock())),
                     "login": identity["login"],
                 }
         header = env.get("HTTP_AUTHORIZATION", "")
         if not header.startswith("Bearer ") or len(header) > 512:
             raise DeskError(401, "a desk session is required")
         with self.ledger.tx() as c:
+            # Reading the body and waiting for the writer lock can outlast a lease.
+            now = int(self.clock())
             actor = auth.identify(c, header[7:], now)
             if not actor:
                 raise DeskError(401, "unknown or expired desk session")
@@ -136,6 +139,7 @@ class Application:
                         "unit",
                         "program",
                         "kind",
+                        "mode",
                         "another",
                         "handle",
                     },
@@ -160,6 +164,7 @@ class Application:
                     program=args.get("program"),
                     level=args.get("level"),
                     kind=args.get("kind"),
+                    mode=args.get("mode"),
                     another=args.get("another") == "1",
                 )
             lid = args.get("id" if path == "/desk/lease" else "lease")
@@ -187,9 +192,15 @@ class Application:
         except Exception:
             logging.exception("desk request failed")
             status, result = 500, {"error": "desk unavailable"}
-        out = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+        plain = isinstance(result, str)
+        out = (
+            result if plain else json.dumps(result, ensure_ascii=False, allow_nan=False)
+        ).encode()
         headers = [
-            ("Content-Type", "application/json; charset=utf-8"),
+            (
+                "Content-Type",
+                ("text/plain" if plain else "application/json") + "; charset=utf-8",
+            ),
             ("Content-Length", str(len(out))),
             ("Cache-Control", "no-store"),
         ]
@@ -215,7 +226,14 @@ def configured():
     )
     repo = os.environ.get("PBQP_DESK_REPO", "xi-zhao/pequalbqp-proofs")
     return Application(
-        Ledger(db, catalog["units"], repo, landed),
+        # The advertised PR target is metadata. Actions verifies the repository's default branch.
+        Ledger(
+            db,
+            catalog["units"],
+            repo,
+            landed,
+            base_branch=os.environ.get("PBQP_DESK_BASE_BRANCH", "main"),
+        ),
         os.environ["PBQP_GITHUB_CLIENT_ID"],
         os.environ["PBQP_DESK_RECEIPT_KEY"].encode(),
     )

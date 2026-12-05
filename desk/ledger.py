@@ -9,6 +9,9 @@ import secrets
 import sqlite3
 import time
 
+from . import pending
+from .lease_time import covered
+
 WINDOW, MAX_AGE, COOLDOWN = 20 * 60, 6 * 3600, 3600
 PRICES = {"warmup": 15, "solid": 45, "hard": 140, "open": 420}
 REASONS = {
@@ -22,6 +25,11 @@ REASONS = {
     "submitted",
 }
 PREFIX = "lean/PEqualBQP/Outside/"
+# Settlement follows the current contribution projection, including after a replay.
+PAID = "EXISTS (SELECT 1 FROM contributions WHERE lease_id=leases.id AND points>0)"
+# A new grant is final for dispatch even if a replay later revokes the old payout.
+SUPERSEDED = "EXISTS (SELECT 1 FROM leases newer WHERE newer.unit_id=leases.unit_id AND newer.rowid>leases.rowid)"
+ACTIVE = f"ended IS NULL AND expires_at>? AND NOT {PAID} AND NOT {SUPERSEDED}"
 
 
 class DeskError(Exception):
@@ -39,7 +47,9 @@ def digest(statement):
     return sha256(statement.encode("utf-8")).hexdigest()
 
 
-SCHEMA = """
+SCHEMA = (
+    pending.SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS season (
  id INTEGER PRIMARY KEY CHECK(id=1), repo TEXT NOT NULL, starts_at INTEGER NOT NULL
 );
@@ -50,6 +60,14 @@ CREATE TABLE IF NOT EXISTS leases (
 );
 CREATE INDEX IF NOT EXISTS lease_unit ON leases(unit_id,expires_at);
 CREATE INDEX IF NOT EXISTS lease_owner ON leases(actor_id,issued_at);
+CREATE TABLE IF NOT EXISTS head_witnesses (
+ pr INTEGER NOT NULL, head TEXT NOT NULL, actor_id INTEGER NOT NULL, seen_at INTEGER NOT NULL,
+ run_id INTEGER NOT NULL, PRIMARY KEY(pr,head,actor_id)
+);
+CREATE TABLE IF NOT EXISTS receipt_disputes (
+ pr INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+ PRIMARY KEY(pr,head,base,kind,payload)
+);
 CREATE TABLE IF NOT EXISTS receipts (
  kind TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL,
  path TEXT NOT NULL, unit_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(kind,pr,head,base)
@@ -65,11 +83,14 @@ CREATE TABLE IF NOT EXISTS contributions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS single_paid_claim ON contributions(lease_id) WHERE points>0;
 """
+)
 
 
 class Ledger:
-    def __init__(self, db, units, repo, landed=(), *, clock=time.time):
-        self.db, self.repo = db, repo
+    def __init__(
+        self, db, units, repo, landed=(), *, clock=time.time, base_branch="main"
+    ):
+        self.db, self.repo, self.base_branch = db, repo, base_branch
         self.units = {u["id"]: u for u in units}
         if len(self.units) != len(units) or not units:
             raise ValueError("a nonempty catalog with unique units is required")
@@ -94,6 +115,13 @@ class Ledger:
             ).fetchone()
             if bound_repo != repo:
                 raise ValueError("ledger is already bound to another repository")
+            if c.execute(
+                "SELECT 1 FROM leases WHERE reason='settled' LIMIT 1"
+            ).fetchone():
+                raise ValueError(
+                    "legacy settled lease may hide a user release; preserve the database "
+                    "and reconcile it offline; do not reset it"
+                )
 
     def connect(self):
         c = sqlite3.connect(self.db, isolation_level=None, timeout=10)
@@ -122,13 +150,22 @@ class Ledger:
             is not None
         )
 
+    def withdrawn(self, c, lease):
+        unit = self.units.get(lease["unit_id"])
+        return (
+            unit is None
+            or digest(unit["statement"]) != lease["goal"]
+            or self.closed(c, unit["id"])
+        )
+
     def lease(self, c, lid, actor, now):
         r = c.execute(
-            "SELECT * FROM leases WHERE id=? AND actor_id=?", (lid, actor["id"])
+            f"SELECT *, {PAID} AS settled, {SUPERSEDED} AS superseded FROM leases WHERE id=? AND actor_id=?",
+            (lid, actor["id"]),
         ).fetchone()
         if r is None:
             raise DeskError(404, "unknown lease")
-        withdrawn = self.closed(c, r["unit_id"])
+        withdrawn = self.withdrawn(c, r)
         return {
             k: r[k]
             for k in (
@@ -139,12 +176,58 @@ class Ledger:
                 "price",
                 "issued_at",
                 "expires_at",
-                "reason",
             )
         } | {
-            "live": not withdrawn and r["ended"] is None and now < r["expires_at"],
+            "reason": r["reason"] or ("settled" if r["settled"] else None),
+            "live": not (withdrawn or r["settled"] or r["superseded"])
+            and r["ended"] is None
+            and now < r["expires_at"],
             "withdrawn": withdrawn,
         }
+
+    def capacity(self, c, actor, now):
+        # Verified direct work counts even when unleased; public practice does not.
+        checked = sum(
+            not self.units.get(uid, {}).get("practice_only")
+            for (uid,) in c.execute(
+                "SELECT unit_id FROM contributions WHERE actor_id=? AND reduction=0 AND reason!='practice'",
+                (actor["id"],),
+            )
+        )
+        expired = sum(
+            not self.withdrawn(c, r)
+            for r in c.execute(
+                f"""
+                SELECT * FROM leases WHERE actor_id=? AND ended IS NULL AND expires_at>? AND expires_at<=?
+                AND NOT {PAID} AND NOT EXISTS (SELECT 1 FROM pr_activity WHERE lease_id=leases.id)
+                AND NOT EXISTS (SELECT 1 FROM leases newer WHERE newer.unit_id=leases.unit_id
+                                AND newer.rowid>leases.rowid AND newer.issued_at<leases.expires_at)
+                """,
+                (actor["id"], now - 3600, now),
+            )
+        )
+        return max(2, 2 + checked - expired)
+
+    def available_at(self, c, u, goal, actor, now, *, targeted):
+        uid = u["id"]
+        busy = c.execute(
+            f"SELECT max(expires_at) FROM leases WHERE unit_id=? AND goal=? AND {ACTIVE}",
+            (uid, goal, now),
+        ).fetchone()[0]
+        cool = c.execute(
+            "SELECT max(ended)+? FROM leases WHERE actor_id=? AND unit_id=? AND reason IN ('other','out_of_time')",
+            (COOLDOWN, actor["id"], uid),
+        ).fetchone()[0]
+        # The upstream proof-of route gives another claimant a 30-minute head start.
+        priority = None
+        if targeted:
+            priority = c.execute(
+                "SELECT max(issued_at)+1800 FROM leases WHERE unit_id=? AND goal=? AND actor_id<>?",
+                (uid, goal, actor["id"]),
+            ).fetchone()[0]
+        return max(
+            busy or 0, cool or 0, priority or 0, pending.wait_until(c, uid, goal, now)
+        )
 
     def next(
         self,
@@ -157,6 +240,7 @@ class Ledger:
         program=None,
         level=None,
         kind=None,
+        mode=None,
         another=False,
     ):
         required(
@@ -173,62 +257,69 @@ class Ledger:
             kind is None or kind in {u["kind"] for u in self.units.values()},
             "unsupported unit kind",
         )
-        if unit is not None and unit not in self.units:
-            raise DeskError(404, "unknown unit")
-        held = list(
-            c.execute(
-                "SELECT * FROM leases WHERE actor_id=? AND ended IS NULL AND expires_at>? ORDER BY issued_at,rowid",
-                (actor["id"], now),
+        required(mode in (None, "check", "reduce", "refute"), "unknown proof mode")
+
+        def compatible(u):
+            return (
+                (kind is None or kind == u["kind"])
+                and (mode != "check" or u["kind"] == "prove")
+                and (mode != "reduce" or u.get("reductions"))
+                and (mode != "refute" or u.get("refutation") or u["kind"] == "refute")
             )
-        )
-        held = [r for r in held if not self.closed(c, r["unit_id"])]
+
+        def matches(u):
+            return (
+                compatible(u)
+                and (unit is None or unit == u["id"])
+                and (program is None or program == u["program"])
+                and (level is None or level == u["level"])
+            )
 
         def result(lid, uid):
-            return {"gap": self.units[uid], "lease": self.lease(c, lid, actor, now)}
+            return {
+                "gap": self.units[uid],
+                "lease": self.lease(c, lid, actor, now),
+                "repo": self.repo,
+                "base_branch": self.base_branch,
+            }
 
-        for r in held:
-            # A normal next is safe to retry even if another grant is already held.
-            if unit == r["unit_id"] or (unit is None and not another):
-                return result(r["id"], r["unit_id"])
-        wins = c.execute(
-            "SELECT count(*) FROM contributions WHERE actor_id=? AND points>0 AND reduction=0",
-            (actor["id"],),
-        ).fetchone()[0]
-        capacity = min(5, 2 + wins // 5)
-        if len(held) >= capacity:
+        held = 0
+        withdrawn_target = False
+        for r in c.execute(
+            f"SELECT * FROM leases WHERE actor_id=? AND {ACTIVE} ORDER BY issued_at,rowid",
+            (actor["id"], now),
+        ):
+            uid = r["unit_id"]
+            if self.withdrawn(c, r):
+                if uid == unit:
+                    withdrawn_target = True
+                continue
+            held += 1
+            if (not another or unit == uid) and matches(self.units[uid]):
+                return result(r["id"], uid)
+        if withdrawn_target and (not another or unit not in self.units):
+            raise DeskError(410, "the leased statement was withdrawn", withdrawn=True)
+        if unit is not None:
+            if unit not in self.units:
+                raise DeskError(404, "unknown unit")
+            if self.closed(c, unit):
+                raise DeskError(410, "unit already settled", withdrawn=True)
+        capacity = self.capacity(c, actor, now)
+        if held >= capacity:
             raise DeskError(409, "account at lease capacity", capacity=capacity)
+        if held and not another:
+            raise DeskError(
+                409, "no held lease matches; use --another to take another unit"
+            )
         waits = []
         for u in self.units.values():
             uid = u["id"]
-            if (
-                (unit and unit != uid)
-                or (program and program != u["program"])
-                or (level and level != u["level"])
-                or (kind and kind != u["kind"])
-            ):
+            if not matches(u) or self.closed(c, uid):
                 continue
-            if self.closed(c, uid):
-                if unit:
-                    raise DeskError(410, "unit already settled", withdrawn=True)
-                continue
-            busy = c.execute(
-                "SELECT max(expires_at) FROM leases WHERE unit_id=? AND ended IS NULL AND expires_at>?",
-                (uid, now),
-            ).fetchone()[0]
-            cool = c.execute(
-                "SELECT max(ended)+? FROM leases WHERE actor_id=? AND unit_id=? AND reason IN ('other','out_of_time')",
-                (COOLDOWN, actor["id"], uid),
-            ).fetchone()[0]
-            # The upstream proof-of route gives another claimant a 30-minute head start.
-            priority = (
-                c.execute(
-                    "SELECT max(issued_at)+1800 FROM leases WHERE unit_id=? AND actor_id<>?",
-                    (uid, actor["id"]),
-                ).fetchone()[0]
-                if unit
-                else None
+            goal = digest(u["statement"])
+            available = self.available_at(
+                c, u, goal, actor, now, targeted=unit is not None
             )
-            available = max(busy or 0, cool or 0, priority or 0)
             if available > now:
                 waits.append(available - now)
                 continue
@@ -242,16 +333,46 @@ class Ledger:
                     actor["login"],
                     model,
                     self.price(u),
-                    digest(u["statement"]),
+                    goal,
                     now,
                     now + WINDOW,
                 ),
             )
             return result(lid, uid)
+        # Alternatives are suggestions, not grants. A targeted follow-up must be able to take them.
+        target = self.units.get(unit, {})
+        hint_kind = kind or target.get("kind")
+        hint_level = level or target.get("level")
+        ranks = {name: i for i, name in enumerate(PRICES)}
+        nearest = []
+        for u in self.units.values():
+            if (
+                not compatible(u)
+                or (hint_kind and u["kind"] != hint_kind)
+                or self.closed(c, u["id"])
+            ):
+                continue
+            if (
+                self.available_at(
+                    c, u, digest(u["statement"]), actor, now, targeted=True
+                )
+                <= now
+            ):
+                nearest.append(
+                    {"unit": u["id"], "level": u["level"], "price": self.price(u)}
+                )
+        nearest.sort(
+            key=lambda r: (
+                abs(ranks[r["level"]] - ranks[hint_level]) if hint_level else 0,
+                -r["price"],
+                r["unit"],
+            )
+        )
         return {
             "gap": None,
             "lease": None,
             "retry_after_s": min(waits) if waits else None,
+            "nearest": nearest[:3],
         }
 
     def update(self, c, actor, now, lid, reason=None):
@@ -276,31 +397,49 @@ class Ledger:
         )
         required(m, "invalid proof path")
         uid = "L-" + (m[1] or m[2]).replace("_", "-")
-        required(
-            uid in self.units and (not m[2] or self.units[uid]["reductions"]),
-            "unknown unit or reduction",
-        )
+        # Receipts describe an immutable base's catalog, not today's assignments.
+        # A signed merge can withdraw a path but cannot by itself award credit.
         return uid, bool(m[2])
 
     def receipt(self, c, e):
         k = e.get("kind")
         required(
-            k in ("accepted", "merged") and e.get("repo") == self.repo,
+            k in ("seen", "closed", "accepted", "merged")
+            and e.get("repo") == self.repo,
             "unexpected receipt source",
         )
         for f in ("pr", "actor_id", "run_id"):
             required(type(e.get(f)) is int and 0 < e[f] < 2**63, "invalid " + f)
-        for f, pat in [
-            ("head", r"[a-f0-9]{40}"),
-            ("base", r"[a-f0-9]{40}"),
-            ("sha256", r"[a-f0-9]{64}"),
-            ("login", r"[\w\[\]-]{1,100}"),
-            ("path", r".{1,200}"),
-        ]:
+        patterns = {"head": r"[a-f0-9]{40}", "login": r"[\w\[\]-]{1,100}"}
+        if k in ("accepted", "merged"):
+            patterns.update(
+                base=r"[a-f0-9]{40}", sha256=r"[a-f0-9]{64}", path=r".{1,200}"
+            )
+        for f, pat in patterns.items():
             required(
                 isinstance(e.get(f), str) and re.fullmatch(pat, e[f]), "invalid " + f
             )
-        uid, cut = self.parse_path(e["path"])
+        if k in ("seen", "closed"):
+            at = e.get("seen_at" if k == "seen" else "closed_at")
+            required(type(at) is int and 0 < at < 2**63, "invalid activity clock")
+            pending.observe(c, e, at)
+            if k == "closed":
+                return {"state": "closed"}
+            changed = c.execute(
+                """INSERT INTO head_witnesses VALUES(?,?,?,?,?)
+                ON CONFLICT(pr,head,actor_id) DO UPDATE SET seen_at=excluded.seen_at,run_id=excluded.run_id
+                WHERE excluded.seen_at < head_witnesses.seen_at""",
+                (e["pr"], e["head"], e["actor_id"], e["seen_at"], e["run_id"]),
+            ).rowcount
+            if changed:
+                merged = c.execute(
+                    "SELECT unit_id FROM receipts WHERE kind='merged' AND pr=? AND head=?",
+                    (e["pr"], e["head"]),
+                ).fetchone()
+                if merged:
+                    self.project(c, merged[0])
+            return {"state": "witnessed"}
+        uid, _ = self.parse_path(e["path"])
         if k == "accepted":
             required(
                 e.get("unit") == uid
@@ -351,7 +490,26 @@ class Ledger:
         if not old or any(
             old.get(f) != e.get(f) for f in set(e) | set(old) if f not in mutable
         ):
-            raise DeskError(409, "conflicting receipt for the same event")
+            # Preserve signed contradictory facts. Never let an exception roll back
+            # a genuine merge observation or leave a formerly paid row in place.
+            c.execute(
+                "INSERT OR IGNORE INTO receipt_disputes VALUES (?,?,?,?,?)",
+                (*key, k, json.dumps(e, sort_keys=True)),
+            )
+            actual = c.execute(
+                "SELECT unit_id FROM receipts WHERE pr=? AND kind='merged'", (e["pr"],)
+            ).fetchone()
+            if actual:
+                self.project(c, actual[0])
+            return {
+                "state": "conflict",
+                "error": "conflicting receipt for the same event",
+            }
+        if c.execute(
+            "SELECT 1 FROM receipt_disputes WHERE pr=? AND (kind='merged' OR (head=? AND base=?))",
+            key,
+        ).fetchone():
+            return {"state": "conflict", "error": "receipt is disputed"}
         if k == "accepted" and e["head_seen_at"] < old["head_seen_at"]:
             c.execute(
                 "UPDATE receipts SET payload=? WHERE kind=? AND pr=? AND head=? AND base=?",
@@ -361,7 +519,7 @@ class Ledger:
             return {"state": "awaiting_" + ("accepted" if k == "merged" else "merge")}
         a, m = rows["accepted"], rows["merged"]
         if any(a[f] != m[f] for f in ("actor_id", "sha256", "path")):
-            raise DeskError(409, "merge and kernel receipt disagree")
+            return {"state": "conflict", "error": "merge and kernel receipt disagree"}
         if m["opened_at"] < self.starts_at:
             return {
                 "state": "preseason",
@@ -384,18 +542,23 @@ class Ledger:
         receipts and leases remain on disk; contribution rows are their read model.
         """
         pairs = [
-            (json.loads(a), json.loads(m))
-            for a, m in c.execute(
+            (json.loads(a), json.loads(m), first_seen)
+            for a, m, first_seen in c.execute(
                 """
-            SELECT a.payload,m.payload FROM receipts a JOIN receipts m USING(pr,head,base,path,unit_id)
-            WHERE a.kind='accepted' AND m.kind='merged' AND a.unit_id=?""",
+            SELECT a.payload,m.payload,w.seen_at FROM receipts a JOIN receipts m USING(pr,head,base,path,unit_id)
+            LEFT JOIN head_witnesses w ON w.pr=a.pr AND w.head=a.head AND w.actor_id=json_extract(a.payload,'$.actor_id')
+            WHERE a.kind='accepted' AND m.kind='merged' AND a.unit_id=?
+            AND json_extract(a.payload,'$.actor_id')=json_extract(m.payload,'$.actor_id')
+            AND json_extract(a.payload,'$.sha256')=json_extract(m.payload,'$.sha256')
+            AND NOT EXISTS (SELECT 1 FROM receipt_disputes d WHERE d.pr=m.pr
+                            AND (d.kind='merged' OR (d.head=m.head AND d.base=m.base)))""",
                 (uid,),
             )
         ]
         c.execute("DELETE FROM contributions WHERE unit_id=?", (uid,))
         cuts, paths, paid = set(), set(), set()
         solved = False
-        for a, m in sorted(
+        for a, m, first_seen in sorted(
             pairs, key=lambda pair: (pair[1]["merged_at"], pair[1]["pr"])
         ):
             if m["opened_at"] < self.starts_at or a["path"] in paths:
@@ -410,11 +573,8 @@ class Ledger:
             if lease:
                 # Both the PR and the accepted head must arrive during the lease.
                 # GitHub event clocks count, never Git author dates or CI latency.
-                seen = a["head_seen_at"]
-                if not (
-                    lease["issued_at"] <= m["opened_at"] <= seen < lease["expires_at"]
-                    and seen <= m["merged_at"]
-                ) or (lease["ended"] is not None and lease["ended"] < seen):
+                seen = min(a["head_seen_at"], first_seen or a["head_seen_at"])
+                if seen > m["merged_at"] or not covered(c, lease, m["opened_at"], seen):
                     reason = "not_live_at_submission"
                 elif lease["goal"] != a["statement_sha256"]:
                     reason = "statement_changed"
@@ -430,7 +590,7 @@ class Ledger:
             if cut:
                 if solved or len(cuts) >= 3 or m["actor_id"] in cuts:
                     value, reason = 0, "surplus_cut"
-                else:
+                elif value:
                     cuts.add(m["actor_id"])
             else:
                 solved = True
@@ -455,11 +615,6 @@ class Ledger:
                     lease["model"] if lease else None,
                 ),
             )
-            if lease and reason == "leased":
-                c.execute(
-                    "UPDATE leases SET ended=?,reason='settled' WHERE id=? AND (ended IS NULL OR ended>?)",
-                    (m["merged_at"], lease["id"], m["merged_at"]),
-                )
 
     def leaderboard(self, c):
         rows = [

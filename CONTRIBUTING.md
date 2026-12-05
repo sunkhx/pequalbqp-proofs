@@ -58,7 +58,7 @@ Put the lease line printed by the client in the PR body (`Lease: <id>`) and open
 
 ## Submit a proof
 
-From a fork, start a branch from the current upstream default branch. After the local check, commit the single proof file, push the branch to your fork, and open a PR against the upstream default branch. In the example below, replace `OWNER` with the account or organization that hosts the upstream proofs repository.
+Start a branch from the current upstream default branch. For a ranked submission keep the branch linear: add the single proof file and only edit that file in later commits. `take UNIT --reduce` chooses an unused numbered path and remembers it for `check UNIT --reduce`. After the check, commit the exact checked bytes and push the branch to your own fork. `tools/pbqp.sh submit UNIT` preflights without opening a PR; add `--open` to submit to the repository and branch on your assignment. It does not commit, push or merge. Alternatively create the PR manually with its exact `Lease:` line. In the unranked example below, replace `OWNER` with the upstream account or organization.
 
 ```sh
 git add lean/PEqualBQP/Outside/L_sim_1.lean

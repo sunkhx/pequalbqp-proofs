@@ -4,11 +4,6 @@ on:
     types: [opened, reopened, synchronize, edited, ready_for_review, closed]
 
 permissions: {}
-concurrency:
-  # Once a verdict is posted, a later edit/close must not cancel its delivery.
-  # Without Desk, open events retain the original per-PR cancellation policy.
-  group: proof-pr-${{ github.event.pull_request.number }}-${{ (vars.PBQP_DESK_URL != '' || github.event.action == 'closed') && github.run_id || 'verify' }}
-  cancel-in-progress: true
 
 env:
   BASE: ${{ github.event.pull_request.base.sha }}
@@ -16,25 +11,72 @@ env:
   STATUS_CONTEXT: PEqualBQP / Lean kernel
 
 jobs:
+  desk-observation:
+    if: >-
+      vars.PBQP_DESK_URL != '' && github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize' ||
+      (github.event.action == 'closed' && !github.event.pull_request.merged))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/scripts/desk_receipt.py
+          sparse-checkout-cone-mode: false
+      - name: Read optional immutable submission trees
+        id: trees
+        if: >-
+          github.event.action != 'closed' && github.event.pull_request.changed_files == 1 && contains(github.event.pull_request.body, 'Lease: ')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          [[ $PR_COMMITS =~ ^[1-9][0-9]*$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth="$((PR_COMMITS + 1))" --filter=blob:none \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$HEAD"
+      - name: Deliver head observation
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PBQP_DESK_RECEIPT_KEY: ${{ secrets.PBQP_DESK_RECEIPT_KEY }}
+          SEEN_OBJECTS: ${{ steps.trees.outcome == 'success' }}
+          KIND: ${{ github.event.action == 'closed' && 'closed' || 'seen' }}
+        run: python3 -I .github/scripts/desk_receipt.py "$KIND"
+
   pending:
     if: github.event.action != 'closed' && github.event.pull_request.base.ref == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     permissions:
+      pull-requests: read
       statuses: write
+    outputs:
+      current: ${{ steps.pending.outputs.current }}
     steps:
       - name: Mark this head pending
+        id: pending
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          TARGET: ${{ github.event.repository.default_branch }}
         run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg base "$BASE" --arg head "$HEAD" --arg target "$TARGET" \
+            '.state == "open" and .base.ref == $target and .base.sha == $base and .head.sha == $head' <<< "$pr" >/dev/null || exit 0
           gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context="$STATUS_CONTEXT" \
             -f description='Checking the submitted proof against the base catalog' \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
 
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+
   judge:
     needs: pending
-    # Supersede expensive checks, not already-earned notifications on other runners.
+    if: needs.pending.outputs.current == 'true'
+    # GitHub need not schedule deliveries in event order. Only equivalent checks can supersede one another.
     concurrency:
-      group: proof-judge-${{ github.event.pull_request.number }}
+      group: proof-judge-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.sha }}-${{ github.event.pull_request.head.sha }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -113,17 +155,14 @@ jobs:
           exit "$code"
 
   report:
-    needs: [pending, judge]
-    if: always() && needs.pending.result == 'success' && needs.judge.result != 'cancelled' && !cancelled()
+    needs: [pending, judge, desk-accepted]
+    if: always() && needs.pending.result == 'success' && needs.pending.outputs.current == 'true' && needs.judge.result != 'cancelled' && !cancelled()
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
       statuses: write
-    outputs:
-      accepted: ${{ steps.verdict.outputs.accepted }}
     steps:
       - name: Attach the verdict to the submitted commit
-        id: verdict
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -131,15 +170,19 @@ jobs:
           RESULT: ${{ needs.judge.result }}
           ACCEPTED: ${{ needs.judge.outputs.accepted }}
           REJECTED: ${{ needs.judge.outputs.rejected }}
+          DESK_ENABLED: ${{ vars.PBQP_DESK_URL != '' }}
+          DELIVERY: ${{ needs.desk-accepted.result }}
         run: |
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
-          [[ $(jq -r .head.sha <<< "$pr") == "$HEAD" ]] || exit 0
+          jq -e --arg base "$BASE" --arg head "$HEAD" --arg target "$TARGET" \
+            '.state == "open" and .base.ref == $target and .base.sha == $base and .head.sha == $head' <<< "$pr" >/dev/null || exit 0
           state=error; description='FAULT · verification did not finish'
-          if ! jq -e --arg base "$BASE" --arg target "$TARGET" \
-              '.state == "open" and .base.ref == $target and .base.sha == $base' <<< "$pr" >/dev/null; then
-            description='STALE · the PR or base changed during verification'
-          elif [[ $RESULT == success && $ACCEPTED == true ]]; then
-            state=success; description='ACCEPTED · Lean kernel and source manifest verified'
+          if [[ $RESULT == success && $ACCEPTED == true ]]; then
+            if [[ $DESK_ENABLED == false || $DELIVERY == success ]]; then
+              state=success; description='ACCEPTED · Lean kernel and source manifest verified'
+            else
+              description='FAULT · Desk acceptance was not confirmed; see the receipt job'
+            fi
           elif [[ $RESULT == failure && $REJECTED == true ]]; then
             state=failure; description='REJECTED · see the file or kernel verdict in the run'
           fi
@@ -147,13 +190,10 @@ jobs:
             -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
           echo "$description" >> "$GITHUB_STEP_SUMMARY"
           [[ $state == success ]]
-          echo 'accepted=true' >> "$GITHUB_OUTPUT"
 
   desk-accepted:
-    needs: [judge, report]
-    if: >-
-      vars.PBQP_DESK_URL != '' && needs.judge.result == 'success' && needs.judge.outputs.accepted == 'true' &&
-      needs.report.result == 'success' && needs.report.outputs.accepted == 'true'
+    needs: judge
+    if: vars.PBQP_DESK_URL != '' && needs.judge.result == 'success' && needs.judge.outputs.accepted == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -164,6 +204,14 @@ jobs:
           persist-credentials: false
           sparse-checkout: /.github/scripts/desk_receipt.py
           sparse-checkout-cone-mode: false
+      - name: Fetch immutable proof history without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          [[ $PR_COMMITS =~ ^[1-9][0-9]*$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth="$((PR_COMMITS + 1))" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$HEAD"
       - name: Deliver accepted receipt
         env:
           PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
@@ -186,11 +234,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
         run: |
           git init --quiet
-          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth=2 \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$MERGE_SHA" "$GITHUB_WORKFLOW_SHA"
+          fetch() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags \
+            --depth="$1" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "${@:2}"; }
+          fetch 2 "$MERGE_SHA" "$GITHUB_WORKFLOW_SHA"
           git show "$GITHUB_WORKFLOW_SHA:.github/scripts/desk_receipt.py" > "$RUNNER_TEMP/desk_receipt.py"
+          range=$(python3 -I "$RUNNER_TEMP/desk_receipt.py" needs-range)
+          if [[ $range == true ]]; then
+            [[ $PR_COMMITS =~ ^[1-9][0-9]*$ ]]
+            fetch "$((PR_COMMITS + 1))" "$HEAD" "$MERGE_SHA"
+          fi
       - name: Deliver merged receipt
         env:
           PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}

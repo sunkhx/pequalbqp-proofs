@@ -51,6 +51,7 @@ class Wire(HTTPHandler, HTTPSHandler):
 START = {'device_code': 'private-device-code', 'user_code': 'ABCD-EFGH',
          'verification_uri': 'https://github.com/login/device', 'expires_in': 900, 'interval': 5}
 ACTOR = {'id': 123, 'login': 'proof-tester'}
+TARGET = {'repo': 'example-lab/proofs.v2', 'base_branch': 'season/2.x'}
 
 
 class AuthTests(unittest.TestCase):
@@ -152,7 +153,7 @@ class ClientTests(unittest.TestCase):
 
     def copy_repo(self):
         root = self.tmp / 'proofs'
-        for file in ('tools/pbqp.sh', 'tools/desk_client.py', 'units/season-1.json'):
+        for file in ('tools/pbqp.sh', 'tools/desk_client.py', 'tools/file-guard.py', 'units/season-1.json'):
             (root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / file, root / file)
         self.enter_patch(patch.object(client, 'ROOT', root))
@@ -234,12 +235,13 @@ class ClientTests(unittest.TestCase):
         root = self.copy_repo()
         unit = client._catalog()['L-fnd-1']
         lease = {'id': 'lease-1', 'unit_id': unit['id'], 'price': 0, 'expires_at': 12345}
-        assignment = {'gap': {**unit, 'practice_only': True}, 'lease': lease}
+        assignment = {**TARGET, 'gap': {**unit, 'practice_only': True}, 'lease': lease}
         self.desk.save_token('desk-secret')
         calls = self.replies((200, assignment), (200, assignment), (200, lease))
         out = self.cli('next', '--another', '--program', unit['program'], '--level', unit['level'], '--model', 'a+b')
         self.assertIn('zero points', out)
         self.assertIn('\nLease: lease-1\n', out)
+        self.assertIn("gh pr create --repo example-lab/proofs.v2 --base season/2.x", out)
         self.assertIn("--body 'Lease: lease-1'", out)
         req = calls[0]
         self.assertEqual(req.get_method(), 'GET')
@@ -270,7 +272,7 @@ class ClientTests(unittest.TestCase):
                               (unit, {**lease, 'live': False}), (unit, {**lease, 'withdrawn': True}),
                               (unit, {**lease, 'id': 'x\ncommand'}), ({**unit, 'practice_only': True}, lease),
                               (catalog['L-sim-1'], {**lease, 'unit_id': 'L-sim-1'})]:
-            self.replies((200, {'gap': gap, 'lease': assigned}))
+            self.replies((200, {**TARGET, 'gap': gap, 'lease': assigned}))
             with self.assertRaises(client.DeskError):
                 self.cli('take', unit['id'])
         empty = {'gap': None, 'lease': None, 'retry_after_s': 25}
@@ -281,6 +283,258 @@ class ClientTests(unittest.TestCase):
         self.assertFalse((root / 'lean').exists())
         self.assertFalse((root / '.pbqp-state').exists())
 
+    def test_assignment_mode_query_and_mismatch(self):
+        root = self.copy_repo()
+        path = root / 'units/season-1.json'
+        catalog = json.loads(path.read_text())
+        reducible = catalog['units'][0]
+        refutable = next(u for u in catalog['units'] if not u['reductions'] and not u.get('practice_only'))
+        refutable['kind'] = 'refute'
+        path.write_text(json.dumps(catalog))
+        self.desk.save_token('desk-secret')
+        for mode, unit, wrong in [('reduce', reducible, refutable), ('refute', refutable, reducible)]:
+            with self.subTest(mode=mode):
+                lease = {'id': 'lease-1', 'unit_id': unit['id'], 'price': 10, 'expires_at': 12345}
+                result = {**TARGET, 'gap': unit, 'lease': lease}
+                for bad in [{**result, 'gap': wrong, 'lease': {**lease, 'unit_id': wrong['id']}},
+                            {**result, 'mode': 'check'}, {**result, 'lease': {**lease, 'mode': 'check'}}]:
+                    calls = self.replies((200, bad))
+                    with self.assertRaisesRegex(client.DeskError, 'mode'):
+                        self.cli('next', '--' + mode)
+                    self.assertEqual(parse_qs(urlsplit(calls[0].full_url).query), {'mode': [mode]})
+                    self.assertFalse(self.desk.lease_path(unit['id']).exists())
+                calls = self.replies((200, result))
+                out = self.cli('take', unit['id'], '--' + mode)
+                self.assertEqual(parse_qs(urlsplit(calls[0].full_url).query), {'mode': [mode], 'unit': [unit['id']]})
+                self.assertIn(mode.title() + ' ' + unit['id'], out)
+
+    def test_invalid_pr_target_fails_before_writing(self):
+        root = self.copy_repo()
+        unit = client._catalog()['L-fnd-1']
+        lease = dict(id='lease-1', unit_id=unit['id'], price=5, expires_at=12345)
+        self.desk.save_token('desk-secret')
+        for field, values in [('repo', [None, '../other', 'a/..', '--a/r', 'a/r/x', 'a/r\nrun', 'a/r;run']),
+                              ('base_branch', [None, '-b', 'a//b', 'a..b', 'a/.b', 'a.lock/b', 'x.lock',
+                                               'end.', 'HEAD', 'x y', 'a/$(id)', 'x\nrun'])]:
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    result = {**TARGET, 'gap': unit, 'lease': lease}
+                    if value is None:
+                        del result[field]
+                    else:
+                        result[field] = value
+                    self.replies((200, result))
+                    with self.assertRaisesRegex(client.DeskError, 'PR target'):
+                        self.cli('next')
+        self.assertFalse((root / '.pbqp-state').exists())
+        self.assertFalse((root / 'lean').exists())
+
+    def test_new_and_resumed_reductions_follow_the_unit_through_check(self):
+        root = self.copy_repo()
+        outside = root / client.OUTSIDE
+        outside.mkdir(parents=True)
+        self.enter_patch(patch.dict(os.environ, {'PBQP_DESK_URL': ''}))
+        for index in (1, 2):
+            uid, stem = f'L-fnd-{index}', f'R_fnd_{index}'
+            for n in range(1, index + 1):
+                (outside / f'{stem}_{n}.lean').write_text('landed proof')
+            self.cli('take', uid, '--reduce')
+            path = outside / f'{stem}_{index + 1}.lean'
+            self.assertIn('theorem PEqualBQP.Outside.' + path.stem, path.read_text())
+            path.write_text('my edits ' + uid)
+        for index in (1, 2):
+            uid, stem = f'L-fnd-{index}', f'R_fnd_{index}'
+            path = outside / f'{stem}_{index + 1}.lean'
+            # A lower number becomes free while the selected file is being edited.
+            (outside / f'{stem}_1.lean').unlink()
+            self.cli('take', uid)
+            self.cli('take', uid, '--reduce')
+            with patch.object(client.subprocess, 'run') as run:
+                self.cli('check', uid)
+                self.cli('check', uid, '--reduce')
+            self.assertEqual([c.args[0][-3:] for c in run.call_args_list[1::2]],
+                             [[path, root / f'.pbqp-state/{uid}.stmt', 'reduce']] * 2)
+            self.assertEqual(path.read_text(), 'my edits ' + uid)
+            self.assertFalse((outside / f'{stem}_1.lean').exists())
+        self.assertEqual((outside / 'R_fnd_2_2.lean').read_text(), 'landed proof')
+
+    def test_legacy_slot_and_exhaustion(self):
+        root = self.copy_repo()
+        self.enter_patch(patch.dict(os.environ, {'PBQP_DESK_URL': ''}))
+        uid = 'L-fnd-1'
+        self.cli('take', uid, '--reduce')
+        meta = root / '.pbqp-state/L-fnd-1.json'
+        old = json.loads(meta.read_text())
+        del old['reduction_slot']
+        meta.write_text(json.dumps(old))
+        path = root / old['file']
+        path.write_text('legacy draft')
+        self.cli('take', uid, '--reduce')
+        self.assertEqual(path.read_text(), 'legacy draft')
+        self.assertEqual(json.loads(meta.read_text())['file'], old['file'])
+        for n in range(1, 1000):
+            (path.parent / f'R_fnd_2_{n}.lean').touch()
+        with self.assertRaisesRegex(client.DeskError, '999'):
+            self.cli('take', 'L-fnd-2', '--reduce')
+        self.assertFalse((path.parent / 'R_fnd_2_1000.lean').exists())
+        self.assertFalse((meta.parent / 'L-fnd-2.json').exists())
+
+    def submit_fixture(self):
+        root = self.copy_repo()
+        self.enter_patch(patch.dict(os.environ, {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+                                                'GIT_AUTHOR_NAME': 'Tester', 'GIT_COMMITTER_NAME': 'Tester',
+                                                'GIT_AUTHOR_EMAIL': 'tester@example.test',
+                                                'GIT_COMMITTER_EMAIL': 'tester@example.test'}))
+        def git(*args):
+            return subprocess.check_output(['git', '-C', root, *args], text=True).strip()
+
+        git('init', '-q', '-b', 'my-topic')
+        git('add', 'units/season-1.json')
+        git('commit', '-qm', 'fixture base')
+        self.base_sha = git('rev-parse', 'HEAD')
+        self.uid, self.lid = 'L-fnd-1', 'a' * 32
+        self.login, self.repo, self.base = ACTOR['login'], TARGET['repo'], TARGET['base_branch']
+        self.fork = self.login + '/renamed-fork'
+        self.lease = dict(id=self.lid, unit_id=self.uid, price=10, expires_at=12345,
+                          login=self.login, live=True, withdrawn=False)
+        self.desk.save_token('desk-secret')
+        self.replies((200, {**TARGET, 'lease': self.lease, 'gap': client._catalog()[self.uid]}))
+        self.cli('take', self.uid, '--reduce')
+        self.rel = str(client.OUTSIDE / 'R_fnd_1_1.lean')
+        self.proof = root / self.rel
+        self.proof.write_text('-- fixture for the mocked checker\n')
+        with patch.object(client.subprocess, 'run'):
+            self.cli('check', self.uid)
+        git('add', self.rel)
+        git('commit', '-qm', 'fixture proof')
+        self.head = git('rev-parse', 'HEAD')
+        git('remote', 'add', 'my-fork', f'git@github.com:{self.fork}.git')
+        git('update-ref', 'refs/remotes/my-fork/published/topic', self.head)
+        git('branch', '--set-upstream-to=my-fork/published/topic')
+        self.payloads, self.pulls = [], []
+        self.pr = dict(number=17, state='open', head=dict(ref='published/topic', sha=self.head,
+                       repo={'full_name': self.fork}), base=dict(ref=self.base, sha=self.base_sha, repo={'full_name': self.repo}),
+                       body=f'Lease: {self.lid}', user={'login': self.login})
+        self.fork_ref = f'repos/{self.fork}/git/ref/heads/published/topic'
+        self.compare = f'repos/{self.repo}/compare/{self.base_sha}...{self.head}'
+        self.base_catalog = f'repos/{self.repo}/contents/units/season-1.json?ref={self.base_sha}'
+        self.responses = {
+            'user': {'login': self.login},
+            f'repos/{self.fork}': dict(full_name=self.fork, fork=True, owner={'login': self.login},
+                                       parent={'full_name': self.repo}),
+            self.fork_ref: {'object': {'sha': self.head}},
+            f'repos/{self.repo}/git/ref/heads/{self.base}': {'object': {'sha': self.base_sha}},
+            self.compare: {'status': 'ahead', 'files': [{'status': 'added', 'filename': self.rel}]},
+            self.base_catalog: {'units': list(client._catalog().values())},
+        }
+        def github(endpoint, *args, body=None):
+            if body is not None:
+                self.assertEqual(endpoint, f'repos/{self.repo}/pulls')
+                self.payloads.append(body)
+                self.pulls.append(self.pr)
+                return self.pr
+            if endpoint.startswith(f'repos/{self.repo}/pulls?'):
+                self.assertEqual(parse_qs(urlsplit(endpoint).query), {'state': ['all'], 'base': [self.base],
+                                 'head': [f'{self.login}:published/topic'], 'per_page': ['100']})
+                return [self.pulls]
+            return self.responses[endpoint]
+
+        self.enter_patch(patch.object(client, '_github', side_effect=github))
+        self.enter_patch(patch.object(self.desk, 'request', return_value=self.lease))
+        return git
+
+    def test_submit_previews_opens_and_returns_existing_even_after_release(self):
+        self.submit_fixture()
+        self.assertIn('Dry run', self.cli('submit', self.uid, '--reduce'))
+        self.assertEqual(self.payloads, [])
+        url = f'https://github.com/{self.repo}/pull/17'
+        self.assertIn(url, self.cli('submit', self.uid, '--open'))
+        self.assertEqual(self.payloads, [dict(title='Reduce ' + self.uid, head=self.login + ':published/topic',
+                                             base=self.base, body='Lease: ' + self.lid)])
+        self.lease['live'] = False
+        self.pr['state'] = 'closed'
+        self.assertEqual(self.cli('submit', self.uid, '--open').strip(), url)
+        self.pr['body'] += '\nLease: ' + self.lid
+        with self.assertRaisesRegex(client.DeskError, 'Lease line'):
+            self.cli('submit', self.uid, '--open')
+        self.assertEqual(len(self.payloads), 1)
+
+    def test_submit_detects_branch_motion_before_and_during_create(self):
+        self.submit_fixture()
+        github = client._github.side_effect
+        refs = iter([self.head, self.base_sha])
+        def moving_ref(endpoint, *args, **kwargs):
+            if endpoint == self.fork_ref:
+                return {'object': {'sha': next(refs)}}
+            return github(endpoint, *args, **kwargs)
+
+        with patch.object(client, '_github', side_effect=moving_ref), self.assertRaisesRegex(client.DeskError, 'changed'):
+            self.cli('submit', self.uid, '--open')
+        self.assertEqual(self.payloads, [])
+        self.pr['head']['sha'] = self.base_sha
+        with self.assertRaisesRegex(client.DeskError, 'PR created at https://github.com/.*/pull/17'):
+            self.cli('submit', self.uid, '--open')
+        self.assertEqual(len(self.payloads), 1)
+        self.assertTrue(all(call.args == ('lease',) for call in self.desk.request.call_args_list))
+
+    def test_submit_recovers_the_existing_pr_after_a_lost_creation_reply(self):
+        self.submit_fixture()
+        github = client._github.side_effect
+        def lost_response(endpoint, *args, **kwargs):
+            result = github(endpoint, *args, **kwargs)
+            if kwargs.get('body'):
+                raise subprocess.CalledProcessError(1, ['gh', 'api'])
+            return result
+
+        with patch.object(client, '_github', side_effect=lost_response):
+            self.assertIn(f'https://github.com/{self.repo}/pull/17', self.cli('submit', self.uid, '--open'))
+        self.assertEqual(len(self.payloads), 1)
+
+    def test_submit_rejects_wrong_target_head_diff_statement_and_lease(self):
+        self.submit_fixture()
+        for key, value, error in [
+                ('user', {'login': 'other'}, 'your own fork'),
+                (f'repos/{self.fork}', {**self.responses[f'repos/{self.fork}'], 'parent': {'full_name': 'a/b'}},
+                 'your own fork'),
+                (self.fork_ref, {'object': {'sha': self.base_sha}}, 'published fork'),
+                (self.compare, {'status': 'ahead', 'files': [{'status': 'modified', 'filename': self.rel}]},
+                 'exactly the assigned'),
+                (self.compare, {'status': 'ahead', 'files': self.responses[self.compare]['files'] * 2},
+                 'exactly the assigned'),
+                (self.base_catalog, {'units': [{**client._catalog()[self.uid], 'statement': 'changed'}]}, 'frozen')]:
+            with self.subTest(key=key, error=error), patch.dict(self.responses, {key: value}), \
+                    self.assertRaisesRegex(client.DeskError, error):
+                self.cli('submit', self.uid, '--open')
+        for fields, error in [({'login': 'other'}, 'contributor'), ({'unit_id': 'L-sim-1'}, 'contributor'),
+                              ({'live': False}, 'live lease'), ({'withdrawn': True}, 'live lease')]:
+            with patch.dict(self.lease, fields), self.assertRaisesRegex(client.DeskError, error):
+                self.cli('submit', self.uid, '--open')
+        self.assertEqual(self.payloads, [])
+
+    def test_submit_rejects_untracked_branch_staged_or_unchecked_bytes_and_wrong_mode(self):
+        git = self.submit_fixture()
+        git('branch', '--unset-upstream')
+        with self.assertRaisesRegex(client.DeskError, 'must track'):
+            self.cli('submit', self.uid, '--open')
+        git('branch', '--set-upstream-to=my-fork/published/topic')
+        git('rm', '--cached', self.rel)
+        with self.assertRaisesRegex(client.DeskError, 'committed'):
+            self.cli('submit', self.uid, '--open')
+        git('add', self.rel)
+        self.proof.write_text('more edits')
+        with self.assertRaisesRegex(client.DeskError, 'Run check'):
+            self.cli('submit', self.uid, '--open')
+        with self.assertRaisesRegex(client.DeskError, 'mode'):
+            self.cli('submit', self.uid, '--refute', '--open')
+        with patch.object(client.subprocess, 'run'):
+            self.cli('check', self.uid)
+        with self.assertRaisesRegex(client.DeskError, 'committed'):
+            self.cli('submit', self.uid, '--open')
+        (client.ROOT / f'.pbqp-state/{self.uid}.stmt').write_text('changed')
+        with self.assertRaisesRegex(client.DeskError, 'frozen'):
+            self.cli('submit', self.uid, '--open')
+        self.assertEqual(self.payloads, [])
+
     def test_shell_local_practice_and_remote_failure(self):
         root = self.copy_repo()
         script = root / 'tools/pbqp.sh'
@@ -290,6 +544,11 @@ class ClientTests(unittest.TestCase):
         self.assertIn('L-sim-', p.stdout)
         p = subprocess.run([script, 'take', 'L-fnd-1', '--reduce'], env=env, capture_output=True, text=True, check=True)
         self.assertIn('R_fnd_1_1.lean', p.stdout)
+        p = subprocess.run([script, 'check', 'L-fnd-1'], env=env, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('REFUSED', p.stderr)
+        self.assertIn('sorry', p.stderr)
+        self.assertFalse((root / '.pbqp-state/L-fnd-1.checked.json').exists())
         env['PBQP_DESK_URL'] = 'http://elsewhere.test'
         p = subprocess.run([script, 'take', 'L-fnd-2'], env=env, capture_output=True, text=True)
         self.assertNotEqual(p.returncode, 0)
