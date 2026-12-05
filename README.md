@@ -1,7 +1,6 @@
 # pequalbqp proofs
 
-Lean 4 proofs about quantum computation and P vs BQP, each one machine-checked. The site that
-shows what is checked and what is not: https://onemorebench.com/p-vs-bqp
+Lean 4 formalization challenges about quantum computation and P vs BQP. Contributors submit one proof per pull request. The `PEqualBQP / Lean kernel` commit status links the submission to its kernel verdict and source manifest. See [Contributing a proof](CONTRIBUTING.md).
 
 A statement counts here only when the checker accepts a proof of it. Nothing in this repository
 claims more than that: a lemma is "checked", which means a program verified the proof against

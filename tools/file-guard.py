@@ -133,7 +133,13 @@ for k, l in enumerate(L):
     elif re.match("theorem " + re.escape(mod) + r"(?![A-Za-z0-9_'!?.])", c2): thm = True
     else: say("a declaration or command outside the file's own namespace (at the top level only imports, `open` lines, the four limit options, `namespace %s` and `theorem %s` may stand); %s" % (mod, mod, fix))
 if not thm: note(float("inf"), "the theorem must stand at the top level, last, written with its full name: `theorem %s ...`; %s" % (mod, fix))
-if not P: sys.exit(0)
+if not P:
+    # CI prebuilds precisely these pinned imports before the submitted file is visible to Lake.
+    if os.environ.get("PBQP_LIST_IMPORTS") == "1":
+        for line in L[:i]:
+            if line.startswith("import "):
+                print(line.split()[1])
+    sys.exit(0)
 whys = [w if len(w) <= 400 else w[:397] + "..." for _, w in sorted(P, key=lambda x: x[0])]; out = []; size = 0
 for w in whys:  # the guard's caps: 40 lines, 6000 characters with 200 kept back
     if out and (len(out) == 40 or size + 1 + len(w) > 5800): break

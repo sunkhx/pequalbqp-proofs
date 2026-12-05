@@ -14,7 +14,7 @@ The workflow and checker rules are adapted from
    `R_<unit>_<n>.lean` for a reduction, `n` from 1 to 999), with lower case letters, digits and
    underscores only.
 3. It is a plain text file in UTF-8, at most 512 KiB. Not a link, not executable.
-4. The unit must still be open when the pull request is checked.
+4. The base branch supplies the exact statement and allowed imports from `units/season-1.json`. A merged `L_` file closes the unit. A merged `R_` file occupies only its numbered reduction slot. Refutations use the `L_` path when the catalog offers a negated twin. The checker determines which posted statement the file proves.
 
 ## The file
 
@@ -49,3 +49,20 @@ The workflow and checker rules are adapted from
     tools/pbqp.sh take L-sim-1
     # edit lean/PEqualBQP/Outside/L_sim_1.lean
     tools/pbqp.sh check L-sim-1
+
+## Submit a proof
+
+From a fork, start a branch from the current upstream default branch. After the local check, commit the single proof file, push the branch to your fork, and open a PR against the upstream default branch. In the example below, replace `OWNER` with the account or organization that hosts the upstream proofs repository.
+
+```sh
+git add lean/PEqualBQP/Outside/L_sim_1.lean
+git commit -m 'Prove L-sim-1'
+git push -u origin HEAD
+gh pr create --repo OWNER/pequalbqp-proofs --title 'Prove L-sim-1' --body ''
+```
+
+Look for the commit status `PEqualBQP / Lean kernel` on your PR. Its Details link opens the run log. `ACCEPTED` records the kernel verdict and source hashes. `REJECTED` identifies a file rule or a proof that failed checking. `FAULT` records infrastructure failures and can be rerun from Actions. Updating the PR head starts a fresh check. If the base has moved, update the branch to get a fresh verdict. A successful reduction includes its child statements in the log.
+
+## Maintainer setup
+
+Install `.github/workflows/authoritative.yml` on the default branch and enable GitHub Actions. Require the **commit status** `PEqualBQP / Lean kernel` and up-to-date branches for merging proof PRs. Use a separately reviewed maintenance path for catalog and checker changes. The workflow reads the single proof blob using the base and head SHAs, then runs Lean on an ephemeral Linux runner. Only the status jobs have write permission, limited to commit statuses. Merging is a separate maintainer action.

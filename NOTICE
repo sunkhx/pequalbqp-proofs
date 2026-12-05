@@ -7,7 +7,10 @@ This product includes software adapted from open-goat/pequalnp-proofs
   - tools/check-lean.mjs           (the checker wrapper)
   - tools/check-lean-memory.mjs    (memory-ending detection)
   - tools/build.sh, tools/bin/lake (the build queue and lake shim)
-Each adapted file carries a header line stating that it was adapted and what was changed.
+  - tools/file-guard.py           (adapted from the plain-file rules)
+  - .github/scripts/install-elan.sh (unmodified installer from upstream commit
+    6d52019868cb73db250d51621306a4d66018919c)
+The PR workflow follows the base-only intake and isolated compilation in that upstream revision.
 
 This project depends on Physlib (https://github.com/leanprover-community/physlib, Apache License 2.0)
 and Mathlib (https://github.com/leanprover-community/mathlib4, Apache License 2.0).

@@ -106,8 +106,8 @@ if not u:
     print(f"ERROR: unknown unit {uid}", file=sys.stderr); sys.exit(1)
 if mode == "reduce" and not u.get("reductions"):
     print(f"ERROR: unit {uid} is not open to reductions", file=sys.stderr); sys.exit(1)
-if mode == "refute" and not u.get("refutation"):
-    print(f"WARNING: unit {uid} has no curated refutation note; proving ¬({u['statement']})", file=sys.stderr)
+if mode == "refute" and not (u.get("refutation") or u["kind"] == "refute"):
+    print(f"ERROR: unit {uid} has no posted refutation", file=sys.stderr); sys.exit(1)
 
 slug = uid.removeprefix("L-").replace("-", "_")
 if mode == "reduce":
@@ -189,9 +189,11 @@ cmd_check() {
     shift
   done
   local meta_path="$STATE_DIR/$uid.json"
-  if [ ! -f "$meta_path" ]; then
-    # Populate statement file even if author created the proof directly
-    cmd_take "$uid" $([ "$mode" != "check" ] && echo "--$mode" || true) >/dev/null
+  # Refresh the recorded path and statement when switching between a proof and a reduction.
+  if [ "$mode" = check ]; then
+    cmd_take "$uid" >/dev/null
+  else
+    cmd_take "$uid" "--$mode" >/dev/null
   fi
   local rel stmt_file imports_str
   rel="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['file'])" "$meta_path")"

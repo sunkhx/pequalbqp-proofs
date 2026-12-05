@@ -1,0 +1,124 @@
+name: Proof verification
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions: {}
+concurrency:
+  group: proof-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  BASE: ${{ github.event.pull_request.base.sha }}
+  HEAD: ${{ github.event.pull_request.head.sha }}
+  STATUS_CONTEXT: PEqualBQP / Lean kernel
+
+jobs:
+  pending:
+    if: github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Mark this head pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description='Checking the submitted proof against the base catalog' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+
+  judge:
+    needs: pending
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      PBQP_IMAGE: docker.io/library/buildpack-deps@sha256:340c09446966c07cc44318a4f8666e7724a20df69dc3957ae43fa14ac5aef9f0
+      MATHLIB_NO_CACHE_ON_UPDATE: '1'
+      LAKE_ARTIFACT_CACHE: 'false'
+    outputs:
+      rejected: ${{ steps.prepare.outputs.code == '1' || steps.prebuild.outputs.code == '1' || steps.kernel.outputs.code == '1' }}
+      accepted: ${{ steps.kernel.outputs.code == '0' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Read the proof as data and check its file rules
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/intake"
+          code=0
+          python3 -I .github/scripts/proof_pr.py prepare "$RUNNER_TEMP/intake" "$BASE" "$HEAD" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Install the pinned Lean toolchain and isolation image
+        run: |
+          # Reclaim hosted-VM space for imports of the full Mathlib library.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          sh .github/scripts/install-elan.sh v4.4.0 0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2 \
+            "$HOME/.elan" "$(<lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          docker pull "$PBQP_IMAGE"
+      - name: Prebuild the base verifier and pinned imports
+        id: prebuild
+        run: |
+          code=0
+          python3 -I .github/scripts/proof_pr.py prebuild "$RUNNER_TEMP/intake" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Judge the one submitted module
+        id: kernel
+        timeout-minutes: 35
+        run: |
+          tc=$(cd lean && elan which lean)
+          outputs="$RUNNER_TEMP/lean-outputs"
+          mkdir "$outputs"
+          sudo mount -t tmpfs -o size=512m,nosuid,nodev tmpfs "$outputs"
+          for kind in lib/lean ir; do
+            mkdir -p "lean/.lake/build/$kind/PEqualBQP/Outside"
+            sudo install -d -m 755 -o 65534 -g 65534 "$outputs/$kind"
+          done
+          code=0
+          env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 PBQP_BASE="$PWD" PBQP_TC="$(dirname "$(dirname "$tc")")" \
+            PBQP_IMAGE="$PBQP_IMAGE" PBQP_OUTPUTS="$outputs" PEQUALBQP_REAL_LAKE="$PWD/.github/scripts/sandbox-lake.sh" \
+            timeout --kill-after=30 1800 python3 -I .github/scripts/proof_pr.py judge "$RUNNER_TEMP/intake" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+  report:
+    needs: [pending, judge]
+    if: always() && needs.pending.result == 'success' && !cancelled()
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Attach the verdict to the submitted commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          TARGET: ${{ github.event.repository.default_branch }}
+          RESULT: ${{ needs.judge.result }}
+          ACCEPTED: ${{ needs.judge.outputs.accepted }}
+          REJECTED: ${{ needs.judge.outputs.rejected }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          [[ $(jq -r .head.sha <<< "$pr") == "$HEAD" ]] || exit 0
+          state=error; description='FAULT · verification did not finish'
+          if ! jq -e --arg base "$BASE" --arg target "$TARGET" \
+              '.state == "open" and .base.ref == $target and .base.sha == $base' <<< "$pr" >/dev/null; then
+            description='STALE · the PR or base changed during verification'
+          elif [[ $RESULT == success && $ACCEPTED == true ]]; then
+            state=success; description='ACCEPTED · Lean kernel and source manifest verified'
+          elif [[ $RESULT == failure && $REJECTED == true ]]; then
+            state=failure; description='REJECTED · see the file or kernel verdict in the run'
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$state" -f context="$STATUS_CONTEXT" \
+            -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+          echo "$description" >> "$GITHUB_STEP_SUMMARY"
+          [[ $state == success ]]
