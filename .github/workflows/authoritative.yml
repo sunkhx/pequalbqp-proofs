@@ -1,12 +1,9 @@
 name: Proof verification
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+    types: [opened, reopened, synchronize, edited, ready_for_review, closed]
 
 permissions: {}
-concurrency:
-  group: proof-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 env:
   BASE: ${{ github.event.pull_request.base.sha }}
@@ -14,33 +11,90 @@ env:
   STATUS_CONTEXT: PEqualBQP / Lean kernel
 
 jobs:
-  pending:
-    if: github.event.pull_request.base.ref == github.event.repository.default_branch
+  desk-observation:
+    if: >-
+      vars.PBQP_DESK_URL != '' && github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize' ||
+      (github.event.action == 'closed' && !github.event.pull_request.merged))
     runs-on: ubuntu-24.04
     permissions:
-      statuses: write
+      contents: read
     steps:
-      - name: Mark this head pending
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/scripts/desk_receipt.py
+          sparse-checkout-cone-mode: false
+      - name: Read optional immutable submission trees
+        id: trees
+        if: >-
+          github.event.action != 'closed' && github.event.pull_request.changed_files == 1 && contains(github.event.pull_request.body, 'Lease: ')
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
         run: |
+          [[ $PR_COMMITS =~ ^[1-9][0-9]*$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth="$((PR_COMMITS + 1))" --filter=blob:none \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$HEAD"
+      - name: Deliver head observation
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PBQP_DESK_RECEIPT_KEY: ${{ secrets.PBQP_DESK_RECEIPT_KEY }}
+          SEEN_OBJECTS: ${{ steps.trees.outcome == 'success' }}
+          KIND: ${{ github.event.action == 'closed' && 'closed' || 'seen' }}
+        run: python3 -I .github/scripts/desk_receipt.py "$KIND"
+
+  pending:
+    if: github.event.action != 'closed' && github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+      statuses: write
+    outputs:
+      current: ${{ steps.pending.outputs.current }}
+    steps:
+      - name: Mark this head pending
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          TARGET: ${{ github.event.repository.default_branch }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg base "$BASE" --arg head "$HEAD" --arg target "$TARGET" \
+            '.state == "open" and .base.ref == $target and .base.sha == $base and .head.sha == $head' <<< "$pr" >/dev/null || exit 0
           gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context="$STATUS_CONTEXT" \
             -f description='Checking the submitted proof against the base catalog' \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
 
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+
   judge:
     needs: pending
+    if: needs.pending.outputs.current == 'true'
+    # GitHub need not schedule deliveries in event order. Only equivalent checks can supersede one another.
+    concurrency:
+      group: proof-judge-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.sha }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
     env:
-      PBQP_IMAGE: docker.io/library/buildpack-deps@sha256:340c09446966c07cc44318a4f8666e7724a20df69dc3957ae43fa14ac5aef9f0
       MATHLIB_NO_CACHE_ON_UPDATE: '1'
       LAKE_ARTIFACT_CACHE: 'false'
     outputs:
       rejected: ${{ steps.prepare.outputs.code == '1' || steps.prebuild.outputs.code == '1' || steps.kernel.outputs.code == '1' }}
       accepted: ${{ steps.kernel.outputs.code == '0' }}
+      reduction: ${{ steps.kernel.outputs.reduction }}
+      environment: ${{ steps.kernel.outputs.environment }}
+      unit: ${{ steps.prepare.outputs.unit }}
+      path: ${{ steps.prepare.outputs.path }}
+      sha256: ${{ steps.prepare.outputs.sha256 }}
+      statement_sha256: ${{ steps.prepare.outputs.statement_sha256 }}
+      answer: ${{ steps.prepare.outputs.answer }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -50,20 +104,22 @@ jobs:
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
+          DESK_ENABLED: ${{ vars.PBQP_DESK_URL != '' }}
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
         run: |
           mkdir -m 700 "$RUNNER_TEMP/intake"
           code=0
           python3 -I .github/scripts/proof_pr.py prepare "$RUNNER_TEMP/intake" "$BASE" "$HEAD" || code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          exit "$code"
+          [[ $code == 0 && $DESK_ENABLED == true ]] || exit "$code"
+          jq -er '"unit=\(.unit)", "path=\(.path)", "sha256=\(.sha256)"' "$RUNNER_TEMP/intake/input.json" >> "$GITHUB_OUTPUT"
+          digest=$(sha256sum < "$RUNNER_TEMP/intake/statement")
+          echo "statement_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          if [[ -f $RUNNER_TEMP/intake/answer.json ]]; then
+            printf 'answer=%s\n' "$(<"$RUNNER_TEMP/intake/answer.json")" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install the pinned Lean toolchain and isolation image
-        run: |
-          # Reclaim hosted-VM space for imports of the full Mathlib library.
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
-          sh .github/scripts/install-elan.sh v4.4.0 0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2 \
-            "$HOME/.elan" "$(<lean/lean-toolchain)"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          docker pull "$PBQP_IMAGE"
+        run: bash .github/scripts/hosted-kernel.sh install
       - name: Prebuild the base verifier and pinned imports
         id: prebuild
         run: |
@@ -73,34 +129,22 @@ jobs:
           exit "$code"
       - name: Judge the one submitted module
         id: kernel
-        timeout-minutes: 35
+        timeout-minutes: 65
         run: |
-          tc=$(cd lean && elan which lean)
-          outputs="$RUNNER_TEMP/lean-outputs"
-          mkdir "$outputs"
-          sudo mount -t tmpfs -o size=512m,nosuid,nodev tmpfs "$outputs"
-          # Mathlib cache archives unpack with owner-only modes. The sandbox
-          # compiles as nobody, not the prebuild account. Expose only trusted
-          # public build inputs; the repository bind mount remains read-only.
-          chmod -R a+rX lean/.lake
-          for kind in lib/lean ir; do
-            mkdir -p "lean/.lake/build/$kind/PEqualBQP/Outside"
-            sudo install -d -m 755 -o 65534 -g 65534 "$outputs/$kind"
-          done
-          # Exercise the exact sandbox identity before any PR source is installed.
-          # A dependency or mount error is infrastructure, never a rejected proof.
-          PBQP_BASE="$PWD" PBQP_TC="$(dirname "$(dirname "$tc")")" PBQP_OUTPUTS="$outputs" \
-            .github/scripts/sandbox-lake.sh build --no-build +PEqualBQP.Defs
           code=0
-          env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 PBQP_BASE="$PWD" PBQP_TC="$(dirname "$(dirname "$tc")")" \
-            PBQP_IMAGE="$PBQP_IMAGE" PBQP_OUTPUTS="$outputs" PEQUALBQP_REAL_LAKE="$PWD/.github/scripts/sandbox-lake.sh" \
-            timeout --kill-after=30 1800 python3 -I .github/scripts/proof_pr.py judge "$RUNNER_TEMP/intake" || code=$?
+          bash .github/scripts/hosted-kernel.sh judge || code=$?
+          if [[ $code == 0 ]]; then
+            printf 'environment=%s\n' "$(<"$RUNNER_TEMP/intake/environment")" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ $code == 0 && -f $RUNNER_TEMP/intake/reduction.json ]]; then
+            printf 'reduction=%s\n' "$(<"$RUNNER_TEMP/intake/reduction.json")" >> "$GITHUB_OUTPUT"
+          fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
           exit "$code"
 
   report:
-    needs: [pending, judge]
-    if: always() && needs.pending.result == 'success' && !cancelled()
+    needs: [pending, judge, desk-accepted]
+    if: always() && needs.pending.result == 'success' && needs.pending.outputs.current == 'true' && needs.judge.result != 'cancelled' && !cancelled()
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
@@ -114,15 +158,19 @@ jobs:
           RESULT: ${{ needs.judge.result }}
           ACCEPTED: ${{ needs.judge.outputs.accepted }}
           REJECTED: ${{ needs.judge.outputs.rejected }}
+          DESK_ENABLED: ${{ vars.PBQP_DESK_URL != '' }}
+          DELIVERY: ${{ needs.desk-accepted.result }}
         run: |
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
-          [[ $(jq -r .head.sha <<< "$pr") == "$HEAD" ]] || exit 0
+          jq -e --arg base "$BASE" --arg head "$HEAD" --arg target "$TARGET" \
+            '.state == "open" and .base.ref == $target and .base.sha == $base and .head.sha == $head' <<< "$pr" >/dev/null || exit 0
           state=error; description='FAULT · verification did not finish'
-          if ! jq -e --arg base "$BASE" --arg target "$TARGET" \
-              '.state == "open" and .base.ref == $target and .base.sha == $base' <<< "$pr" >/dev/null; then
-            description='STALE · the PR or base changed during verification'
-          elif [[ $RESULT == success && $ACCEPTED == true ]]; then
-            state=success; description='ACCEPTED · Lean kernel and source manifest verified'
+          if [[ $RESULT == success && $ACCEPTED == true ]]; then
+            if [[ $DESK_ENABLED == false || $DELIVERY == success ]]; then
+              state=success; description='ACCEPTED · Lean kernel and source manifest verified'
+            else
+              description='FAULT · Desk acceptance was not confirmed; see the receipt job'
+            fi
           elif [[ $RESULT == failure && $REJECTED == true ]]; then
             state=failure; description='REJECTED · see the file or kernel verdict in the run'
           fi
@@ -130,3 +178,100 @@ jobs:
             -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
           echo "$description" >> "$GITHUB_STEP_SUMMARY"
           [[ $state == success ]]
+
+  verdict-comment:
+    needs: [pending, report]
+    if: >-
+      always() && !cancelled() && vars.PBQP_PR_COMMENTS == 'true' && needs.pending.outputs.current == 'true' &&
+      (needs.report.result == 'success' || needs.report.result == 'failure')
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: read
+      pull-requests: write
+    steps:
+      - name: Link this head to its authoritative verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          marker="<!-- pbqp-verdict-$GITHUB_RUN_ID -->"
+          state=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$HEAD/statuses?per_page=100" |
+            jq -r --arg url "$run_url" --arg ctx "$STATUS_CONTEXT" '[.[][] | select(.context==$ctx and .target_url==$url and .creator.login=="github-actions[bot]")][0].state // ""')
+          case "$state" in success) verdict=ACCEPTED ;; failure) verdict=REJECTED ;; error) verdict=FAULT ;; *) exit 0 ;; esac
+          comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
+          id=$(gh api --paginate --slurp "$comments?per_page=100" |
+            jq -r --arg marker "$marker" 'first(.[][] | select(.user.login=="github-actions[bot]" and (.body|startswith($marker))).id) // ""')
+          body=$(printf '%s\n**%s** · `%s` · [kernel run](%s)' "$marker" "$verdict" "$HEAD" "$run_url")
+          if [[ -n $id ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" --silent
+          else
+            gh api "$comments" -f body="$body" --silent
+          fi
+
+  desk-accepted:
+    needs: judge
+    if: vars.PBQP_DESK_URL != '' && needs.judge.result == 'success' && needs.judge.outputs.accepted == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/scripts/desk_receipt.py
+            /desk/base_refresh.py
+          sparse-checkout-cone-mode: false
+      - name: Fetch immutable proof history without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          [[ $PR_COMMITS =~ ^[1-9][0-9]*$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth="$((PR_COMMITS + 1))" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$HEAD"
+      - name: Deliver accepted receipt
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PBQP_DESK_RECEIPT_KEY: ${{ secrets.PBQP_DESK_RECEIPT_KEY }}
+          UNIT: ${{ needs.judge.outputs.unit }}
+          PROOF_PATH: ${{ needs.judge.outputs.path }}
+          PROOF_SHA256: ${{ needs.judge.outputs.sha256 }}
+          STATEMENT_SHA256: ${{ needs.judge.outputs.statement_sha256 }}
+          REDUCTION_JSON: ${{ needs.judge.outputs.reduction }}
+          PROOF_ENVIRONMENT: ${{ needs.judge.outputs.environment }}
+          ANSWER_JSON: ${{ needs.judge.outputs.answer }}
+          REQUIRE_REDUCTION: 'true'
+        run: python3 -I .github/scripts/desk_receipt.py accepted
+
+  desk-merged:
+    if: >-
+      vars.PBQP_DESK_URL != '' && github.event.action == 'closed' && github.event.pull_request.merged &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Read the sender from the workflow revision and fetch merge objects without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          git init --quiet
+          fetch() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags \
+            --depth="$1" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "${@:2}"; }
+          fetch 2 "$MERGE_SHA" "$GITHUB_WORKFLOW_SHA"
+          git show "$GITHUB_WORKFLOW_SHA:.github/scripts/desk_receipt.py" > "$RUNNER_TEMP/desk_receipt.py"
+          range=$(python3 -I "$RUNNER_TEMP/desk_receipt.py" needs-range)
+          if [[ $range == true ]]; then
+            [[ $PR_COMMITS =~ ^[1-9][0-9]*$ ]]
+            fetch "$((PR_COMMITS + 1))" "$HEAD" "$MERGE_SHA"
+          fi
+      - name: Deliver merged receipt
+        env:
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          PBQP_DESK_RECEIPT_KEY: ${{ secrets.PBQP_DESK_RECEIPT_KEY }}
+        run: python3 -I "$RUNNER_TEMP/desk_receipt.py" merged

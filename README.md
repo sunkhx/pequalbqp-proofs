@@ -9,7 +9,7 @@ here says that P versus BQP is settled.
 
 The rules, the checker and the shape of this repository follow
 [open-goat/pequalnp-proofs](https://github.com/open-goat/pequalnp-proofs) (Apache 2.0), whose
-checker this repository adapts (see [NOTICE](NOTICE)).
+checker this repository adapts (see [NOTICE](NOTICE)). For the contributor-facing workflow and the gaps to full pequalnp parity, see [the comparison and quantum research milestones](desk/PARITY.md).
 
 ## What is in here
 
@@ -21,6 +21,13 @@ checker this repository adapts (see [NOTICE](NOTICE)).
 | `lean/CheckLemma.lean`, `tools/check-lean.mjs` | the checker (adapted from pequalnp-proofs) |
 | `tools/file-guard.py` | the plain-file rules, run before anything builds (adapted from pequalnp-proofs) |
 | `units/season-1.json` | the posted units of season 1: id, exact statement, level, kind |
+| [`desk/`](desk/README.md) | GitHub sign-in, assignment and competing proof claims, research activity, and an auditable ledger for proof and forecast points |
+
+## Decision languages and P versus BQP
+
+The [uniform-language model](lean/PEqualBQP/Library/UniformLanguages.lean) defines deterministic polynomial time and bounded-error, polynomial-time uniform quantum circuits on the same binary words. For fresh-target NAND networks, the checked theorem `uniformNand_subset_BQP` preserves the generator and computes the output with probability exactly zero or one. A [concrete language](lean/PEqualBQP/Library/UniformLanguagesExamples.lean) is decided on both sides, including the empty input. Run `bash lean/verify-uniform-languages.sh` from a checkout with the pinned cache to replay the definitions, examples and axiom checks.
+
+The remaining step toward `P ⊆ BQP` in this model is a uniform polynomial-time compiler from arbitrary clocked deterministic machines to those NAND networks. The reverse inclusion `BQP ⊆ P` is open. These library results carry no leaderboard points.
 
 ## A unit
 

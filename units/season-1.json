@@ -24,6 +24,7 @@
     },
     {
       "id": "L-fnd-2",
+      "depends_on": ["L-fnd-1"],
       "program": "fnd",
       "level": "solid",
       "kind": "prove",
@@ -36,6 +37,7 @@
     },
     {
       "id": "L-fnd-3",
+      "depends_on": ["L-fnd-2"],
       "program": "fnd",
       "level": "solid",
       "kind": "prove",
@@ -48,6 +50,7 @@
     },
     {
       "id": "L-sim-1",
+      "practice_only": true,
       "program": "sim",
       "level": "warmup",
       "kind": "prove",
@@ -120,6 +123,7 @@
     },
     {
       "id": "L-deq-2",
+      "depends_on": ["L-deq-1"],
       "program": "deq",
       "level": "solid",
       "kind": "prove",
@@ -165,6 +169,54 @@
       "context": "Grover search over four items: one query finds the marked item with certainty.",
       "sketch": "H H, query, then the diffusion H H, Z Z, CZ, H H.",
       "dead": []
+    },
+    {
+      "id": "L-bar-1", "program": "bar", "level": "warmup", "kind": "refute", "practice_only": true,
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "¬ (∀ C : PEqualBQP.Circuit 1, C.mat = 1)",
+      "context": "Refute the claim that every one-qubit circuit is the identity, using exact matrix equality."
+    },
+    {
+      "id": "L-deq-4", "program": "deq", "level": "warmup", "kind": "value", "practice_only": true,
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "fun k : ℕ => let allowed := fun C : PEqualBQP.Circuit 1 => (∀ g ∈ C, g.isT = true) ∧ C.mat = (PEqualBQP.Gate.T (0 : Fin 1)).mat; (∃ C, allowed C ∧ PEqualBQP.Circuit.tCount C = k) ∧ (∀ C, allowed C → k ≤ PEqualBQP.Circuit.tCount C)",
+      "context": "Find the minimum T-count for the exact one-qubit T matrix over {T, T†}, with no ancilla. Both gates cost one. Exhibit an attaining circuit and prove a lower bound over the same family."
+    },
+    {
+      "id": "L-deq-5", "program": "deq", "level": "warmup", "kind": "search", "search_range": [0, 2], "practice_only": true,
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "fun i : ℕ => 0 ≤ i ∧ i < 2 ∧ ([[], [.Z 0], [.X 0], [.X 0, .Z 0]] : List (PEqualBQP.Circuit 1))[i]?.map PEqualBQP.Circuit.mat = some (PEqualBQP.Gate.X (0 : Fin 1)).mat",
+      "context": "Search [0,2) for exact Pauli X. Codes 0–3 enumerate [], [Z], [X], [X,Z] on qubit 0, with gates applied left to right. Report a code with its matrix proof or prove every code in this shard misses."
+    },
+    {
+      "id": "L-deq-6", "program": "deq", "level": "warmup", "kind": "search", "search_range": [2, 4], "practice_only": true,
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "fun i : ℕ => 2 ≤ i ∧ i < 4 ∧ ([[], [.Z 0], [.X 0], [.X 0, .Z 0]] : List (PEqualBQP.Circuit 1))[i]?.map PEqualBQP.Circuit.mat = some (PEqualBQP.Gate.X (0 : Fin 1)).mat",
+      "context": "Search [2,4) for exact Pauli X. Codes 0–3 enumerate [], [Z], [X], [X,Z] on qubit 0, with gates applied left to right. Report a code with its matrix proof or prove every code in this shard misses."
+    },
+    {
+      "id": "L-deq-7", "program": "deq", "level": "hard", "kind": "value",
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "fun k : ℕ => let U := PEqualBQP.Circuit.mat ([.T 0, .H 1, .CNOT 1 0, .Tdg 0, .H 0, .T 1, .CNOT 0 1, .T 1, .S 0, .H 1, .Tdg 1] : PEqualBQP.Circuit 2); (∃ C : PEqualBQP.Circuit 2, C.mat = U ∧ C.tCount = k) ∧ (∀ C : PEqualBQP.Circuit 2, C.mat = U → k ≤ C.tCount)",
+      "context": "Determine the exact minimum T-count of this two-qubit target over all circuits in the frozen Clifford+T gate set. Equality is entrywise, including global phase. No ancillas or measurements. Both T and T† cost one; Clifford gates are free and their number is unbounded. The reference circuit gives an upper bound of five. A bounded-depth search alone cannot certify optimality."
+    },
+    {
+      "id": "L-bar-2", "program": "bar", "level": "hard", "kind": "refute",
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "¬ (∀ D : PEqualBQP.Circuit 2, D.IsClifford → ∃ K : PEqualBQP.Circuit 2, K.IsClifford ∧ K.mat = PEqualBQP.Circuit.mat ([.T 0] ++ D ++ [.Tdg 0]))",
+      "context": "Test the proposed cancellation rule: a T and T† on wire 0, separated by an arbitrary two-qubit Clifford circuit, can always both be eliminated. Prove the posted negation. The replacement ranges over every ancilla-free two-qubit Clifford circuit under exact matrix equality, not just replacements of bounded length."
+    },
+    {
+      "id": "L-deq-8", "program": "deq", "level": "solid", "kind": "search", "search_range": [0, 512],
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "fun i : ℕ => 0 ≤ i ∧ i < 512 ∧ (let C : PEqualBQP.Circuit 2 := (List.range 5).map (fun j => let d := i / 4 ^ j % 4; if d = 0 then .T 0 else if d = 1 then .T 1 else if d = 2 then .Tdg 1 else .CNOT 0 1); C.mat = PEqualBQP.controlled (0 : Fin 2) 1 PEqualBQP.matS)",
+      "context": "Exact controlled-S on two qubits, control 0 and target 1, no ancillas or global-phase quotient. Search codes [0,512) of [0,1024). Read exactly five base-4 digits, least significant first, including leading zeros. Digits 0,1,2,3 act as T(0), T(1), T†(1), CNOT(0,1) respectively. A miss excludes only this shard of five-gate words."
+    },
+    {
+      "id": "L-deq-9", "program": "deq", "level": "solid", "kind": "search", "search_range": [512, 1024],
+      "imports": ["PEqualBQP.Defs"], "reductions": false,
+      "statement": "fun i : ℕ => 512 ≤ i ∧ i < 1024 ∧ (let C : PEqualBQP.Circuit 2 := (List.range 5).map (fun j => let d := i / 4 ^ j % 4; if d = 0 then .T 0 else if d = 1 then .T 1 else if d = 2 then .Tdg 1 else .CNOT 0 1); C.mat = PEqualBQP.controlled (0 : Fin 2) 1 PEqualBQP.matS)",
+      "context": "Exact controlled-S on two qubits, control 0 and target 1, no ancillas or global-phase quotient. Search codes [512,1024) of [0,1024). Read exactly five base-4 digits, least significant first, including leading zeros. Digits 0,1,2,3 act as T(0), T(1), T†(1), CNOT(0,1) respectively. A miss excludes only this shard of five-gate words."
     }
   ]
 }

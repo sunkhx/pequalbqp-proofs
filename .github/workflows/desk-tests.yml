@@ -1,0 +1,28 @@
+name: Proof desk tests
+on:
+  pull_request:
+    paths:
+      - 'desk/**'
+      - 'units/**'
+      - 'tools/desk_client.py'
+      - 'tools/pbqp.sh'
+      - '.github/scripts/**'
+      - '.github/workflows/authoritative.yml'
+      - '.github/workflows/compose.yml'
+      - '.github/workflows/desk-tests.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Exercise the desk and proof intake without network services or secrets
+        run: |
+          bash -n tools/pbqp.sh
+          bash -n .github/scripts/hosted-kernel.sh
+          python3 -B -m unittest discover -s desk -v
+          python3 -B -m unittest discover -s .github/scripts -v

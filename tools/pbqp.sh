@@ -1,35 +1,48 @@
 #!/usr/bin/env bash
 # Reference local & desk workflow script for pequalbqp-proofs, mirroring open-goat/pequalnp-proofs tools/pnp.sh.
-#
-# Usage:
-#   tools/pbqp.sh setup
-#   tools/pbqp.sh list [--program fnd|sim|sep|deq|bar] [--level warmup|solid|hard|open]
-#   tools/pbqp.sh next [--program ...] [--level ...]
-#   tools/pbqp.sh take <unit-id> [--refute|--reduce]
-#   tools/pbqp.sh check <unit-id> [--refute|--reduce]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LEAN_DIR="$ROOT/lean"
 UNITS_FILE="$ROOT/units/season-1.json"
-STATE_DIR="$ROOT/.pbqp-state"
-mkdir -p "$STATE_DIR"
 
 export PATH="$HOME/.elan/bin:$PATH"
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
-}
+  cat <<'USAGE'
+tools/pbqp.sh setup | list [--program PROGRAM] [--level LEVEL]
+tools/pbqp.sh next [--unit UNIT | --proof-of UNIT] [--hard] [--program PROGRAM] [--level LEVEL]
+                   [--kind prove|refute|cut|value|search] [--refute|--reduce]
+tools/pbqp.sh take UNIT [--refute|--reduce]
+tools/pbqp.sh value UNIT K | search UNIT found CODE | search UNIT exhausted
+tools/pbqp.sh tidy UNIT [--refute|--reduce]  (remove Lean comments, keep the quantum claim)
+tools/pbqp.sh check UNIT [--refute|--reduce] [--allow-sorry]  (draft only with --allow-sorry)
+tools/pbqp.sh submit UNIT [--refute|--reduce] [--open|--send] [--unleased] [--forecast 0..100]
 
-unit_rel_and_mod() {
-  local uid="$1" mode="${2:-check}"
-  local slug
-  slug="$(printf '%s' "$uid" | sed 's/^L-//; s/-/_/g')"
-  if [ "$mode" = "reduce" ]; then
-    printf 'lean/PEqualBQP/Outside/R_%s_1.lean\tPEqualBQP.Outside.R_%s_1\n' "$slug" "$slug"
-  else
-    printf 'lean/PEqualBQP/Outside/L_%s.lean\tPEqualBQP.Outside.L_%s\n' "$slug" "$slug"
-  fi
+For scored assignments, set PBQP_DESK_URL and run tools/pbqp.sh login.
+Without a Desk URL, next and take are local practice and earn no points.
+--hard prefers harder available work; --level is strict. --kind cut selects a reduction.
+--proof-of needs a configured Desk and the checked bytes already in this clone.
+It shares a unit only after each live holder's 30-minute head start; no extra capacity.
+Remote next and take also accept --another and --model MODEL.
+tools/pbqp.sh lease ID | beat ID | release ID REASON  (ID = lease ID or local unit ID)
+tools/pbqp.sh leaderboard
+tools/pbqp.sh profile {x|linkedin} --set HANDLE | --clear  (public attribution; old copies may remain)
+
+Start from the current target branch. A new reduction takes the first locally free
+number (1–999). Repeating take --reduce resumes the saved file for that unit.
+check UNIT uses the last selected mode. Keep renewing with beat UNIT while working.
+submit UNIT --send publishes only your checked file on a branch of your fork,
+renews the lease, opens the PR and hands the unit back. Retry after a lost reply.
+For an already published branch, submit previews the PR; --open creates it.
+Use --unleased for zero proof points. Optional on release or scored submission:
+--forecast NN gives your percent probability of P = BQP (one award per rolling hour).
+Integer claims use canonical ASCII decimals 0–9999.
+Each search unit leases one frozen [lo,hi) range. A found claim proves one code;
+an exhausted proof excludes every code in the range. To release with a run report,
+use release UNIT exhausted PROGRAM_SHA256 (lowercase hex). The Desk records this
+as self-reported evidence; a formal result requires a checked Lean file.
+USAGE
 }
 
 cmd_setup() {
@@ -61,7 +74,7 @@ cmd_setup() {
 }
 
 cmd_list() {
-  python3 - "$UNITS_FILE" "$ROOT" "$@" <<'PY'
+  python3 -I - "$UNITS_FILE" "$ROOT" "$@" <<'PY'
 import json, os, sys
 units_file, root = sys.argv[1:3]
 args = sys.argv[3:]
@@ -86,137 +99,14 @@ for u in data["units"]:
 PY
 }
 
-cmd_take() {
-  local uid="$1"; shift
-  local mode="check"
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --refute) mode="refute" ;;
-      --reduce) mode="reduce" ;;
-      *) echo "Unknown flag: $1" >&2; exit 2 ;;
-    esac
-    shift
-  done
-  python3 - "$UNITS_FILE" "$ROOT" "$STATE_DIR" "$uid" "$mode" <<'PY'
-import json, os, sys
-units_file, root, state_dir, uid, mode = sys.argv[1:6]
-data = json.load(open(units_file, encoding="utf-8"))
-u = next((x for x in data["units"] if x["id"] == uid), None)
-if not u:
-    print(f"ERROR: unknown unit {uid}", file=sys.stderr); sys.exit(1)
-if mode == "reduce" and not u.get("reductions"):
-    print(f"ERROR: unit {uid} is not open to reductions", file=sys.stderr); sys.exit(1)
-if mode == "refute" and not (u.get("refutation") or u["kind"] == "refute"):
-    print(f"ERROR: unit {uid} has no posted refutation", file=sys.stderr); sys.exit(1)
-
-slug = uid.removeprefix("L-").replace("-", "_")
-if mode == "reduce":
-    rel = f"lean/PEqualBQP/Outside/R_{slug}_1.lean"
-    mod = f"PEqualBQP.Outside.R_{slug}_1"
-    goal = f"Prop1 → Prop2 → ({u['statement']})"
-else:
-    rel = f"lean/PEqualBQP/Outside/L_{slug}.lean"
-    mod = f"PEqualBQP.Outside.L_{slug}"
-    goal = f"¬ ({u['statement']})" if mode == "refute" else u["statement"]
-
-abs_path = os.path.join(root, rel)
-imports = ["Mathlib.Tactic.FinCases", "Mathlib.Tactic.Ring", "Mathlib.Tactic.NormNum"] + list(u.get("imports") or ["PEqualBQP.Defs"])
-os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-if not os.path.exists(abs_path):
-    with open(abs_path, "w", encoding="utf-8", newline="\n") as f:
-        for imp in imports:
-            f.write(f"import {imp}\n")
-        f.write("\n")
-        if mode != "reduce":
-            f.write(f"namespace {mod}\n\nend {mod}\n\n")
-        f.write(f"theorem {mod} : ({goal}) := by\n  sorry\n")
-    status = "skeleton written"
-else:
-    status = "existing file kept"
-
-# Always record the authoritative base statement (check-lean.mjs negates it for `refute`).
-stmt_path = os.path.join(state_dir, f"{uid}.stmt")
-with open(stmt_path, "w", encoding="utf-8", newline="\n") as f:
-    f.write(u["statement"])
-meta_path = os.path.join(state_dir, f"{uid}.json")
-json.dump({"unit": u, "file": rel, "module": mod, "mode": mode, "statement_file": stmt_path},
-          open(meta_path, "w", encoding="utf-8"), indent=2)
-
-print(f"UNIT      {uid} ({u['program']} · {u['level']} · {mode})")
-print(f"FILE      {rel} ({status})")
-print(f"STATEMENT {u['statement']}")
-if u.get("context"): print(f"CONTEXT   {u['context']}")
-if u.get("sketch"):  print(f"SKETCH    {u['sketch']}")
-print(f"NEXT      Edit {rel}, then run: tools/pbqp.sh check {uid}" + (f" --{mode}" if mode != "check" else ""))
-PY
-}
-
-cmd_next() {
-  local uid
-  uid="$(python3 - "$UNITS_FILE" "$ROOT" "$@" <<'PY'
-import json, os, sys
-units_file, root = sys.argv[1:3]
-args = sys.argv[3:]
-prog = level = None
-i = 0
-while i < len(args):
-    if args[i] == "--program" and i + 1 < len(args): prog = args[i + 1]; i += 2
-    elif args[i] == "--level" and i + 1 < len(args): level = args[i + 1]; i += 2
-    else: i += 1
-data = json.load(open(units_file, encoding="utf-8"))
-for u in data["units"]:
-    if prog and u["program"] != prog: continue
-    if level and u["level"] != level: continue
-    slug = u["id"].removeprefix("L-").replace("-", "_")
-    p = os.path.join(root, "lean", "PEqualBQP", "Outside", f"L_{slug}.lean")
-    if not os.path.exists(p):
-        print(u["id"]); sys.exit(0)
-sys.exit(1)
-PY
-)" || { echo "No matching open unit left in $UNITS_FILE." >&2; exit 1; }
-  cmd_take "$uid"
-}
-
-cmd_check() {
-  local uid="$1"; shift
-  local mode="check"
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --refute) mode="refute" ;;
-      --reduce) mode="reduce" ;;
-      *) echo "Unknown flag: $1" >&2; exit 2 ;;
-    esac
-    shift
-  done
-  local meta_path="$STATE_DIR/$uid.json"
-  # Refresh the recorded path and statement when switching between a proof and a reduction.
-  if [ "$mode" = check ]; then
-    cmd_take "$uid" >/dev/null
-  else
-    cmd_take "$uid" "--$mode" >/dev/null
-  fi
-  local rel stmt_file imports_str
-  rel="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['file'])" "$meta_path")"
-  stmt_file="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['statement_file'])" "$meta_path")"
-  imports_str="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(' '.join(d['unit'].get('imports') or ['PEqualBQP.Defs']))" "$meta_path")"
-
-  echo "==> [1/2] Plain-file guard (tools/file-guard.py)"
-  # shellcheck disable=SC2086
-  python3 "$ROOT/tools/file-guard.py" "$ROOT/$rel" $imports_str
-  echo "GUARD OK: plain-file rules passed."
-
-  echo "==> [2/2] Authoritative Lean 4 kernel checker (tools/check-lean.mjs $mode)"
-  node "$ROOT/tools/check-lean.mjs" "$ROOT/$rel" "$stmt_file" "$mode"
-}
-
 cmd="${1:-}"
 [ -n "$cmd" ] || { usage; exit 1; }
 shift
 case "$cmd" in
+  -h|--help|help) usage ;;
   setup) cmd_setup "$@" ;;
-  list)  cmd_list "$@" ;;
-  next)  cmd_next "$@" ;;
-  take)  [ $# -ge 1 ] || { echo "usage: tools/pbqp.sh take <unit-id> [--refute|--reduce]" >&2; exit 2; }; cmd_take "$@" ;;
-  check) [ $# -ge 1 ] || { echo "usage: tools/pbqp.sh check <unit-id> [--refute|--reduce]" >&2; exit 2; }; cmd_check "$@" ;;
+  list) cmd_list "$@" ;;
+  login|lease|beat|release|leaderboard|profile|next|take|value|search|check|tidy|submit)
+    exec python3 -I "$ROOT/tools/desk_client.py" "$cmd" "$@" ;;
   *) usage; exit 1 ;;
 esac

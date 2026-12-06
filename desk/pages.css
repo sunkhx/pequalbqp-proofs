@@ -1,0 +1,83 @@
+@font-face {
+  font-family: 'Chakra Petch';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('/desk/fonts/chakra-petch-bold-latin.woff2') format('woff2');
+}
+:root {
+  --ink: #111111;
+  --secondary: #3f4a5a;
+  --muted: #5c6778;
+  --blue: #0057ff;
+  --tint: #eef4ff;
+  --rule: #d4dce8;
+  --head: #f5f7fa;
+  --mono: 'JetBrains Mono', ui-monospace, Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: white; font: 15px/1.6 Archivo, 'Noto Sans SC', -apple-system, sans-serif; }
+a { color: var(--blue); text-underline-offset: 3px; }
+a:hover { color: #0046cc; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+::selection { background: var(--tint); color: var(--ink); }
+.skip { position: absolute; left: 8px; top: -80px; background: white; padding: 8px; z-index: 2; }
+.skip:focus { top: 8px; }
+header { border-bottom: 2px solid var(--blue); }
+.mast, main { max-width: 1220px; margin: auto; padding-inline: clamp(16px, 4vw, 48px); }
+.mast, nav, .heading, .update { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.brand, h1, h2 { font-family: 'Chakra Petch', 'Noto Sans SC', sans-serif; line-height: 1.2; }
+.brand { color: var(--ink); font-size: 21px; font-weight: 700; letter-spacing: -.025em; text-decoration: none; }
+.brand b { color: var(--blue); }
+nav { gap: 0; }
+nav a { display: block; color: var(--ink); padding: 14px; font-weight: 600; text-decoration: none; }
+nav a:hover { background: var(--tint); }
+nav [aria-current] { background: var(--blue); color: white; }
+main { padding-block: clamp(24px, 4vw, 48px) 60px; }
+h1 { font-size: clamp(28px, 3vw, 36px); letter-spacing: -.025em; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 18px; margin: 0; }
+p { max-width: 74ch; }
+.intro { color: var(--secondary); margin: 8px 0 24px; }
+.update { flex-wrap: wrap; justify-content: flex-start; color: var(--muted); font-size: 14px; }
+.update span { margin-left: auto; }
+section { margin-top: 20px; border: 2px solid var(--ink); }
+.heading { min-height: 52px; padding: 12px 16px; border-bottom: 1px solid var(--ink); }
+.heading a { font-size: 14px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; text-align: left; font-size: 14px; }
+th, td { padding: 10px 16px; vertical-align: top; }
+th { color: var(--secondary); background: var(--head); font-weight: 600; white-space: nowrap; }
+td { border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.proof-file { display: inline-block; width: max-content; max-width: 28ch; overflow-wrap: anywhere; }
+tbody tr:hover { background: #f8fafd; }
+.empty { margin: 0; padding: 20px 16px; color: var(--muted); }
+.catalog { margin: 0; padding: 0; list-style: none; }
+.catalog li { display: grid; grid-template-columns: minmax(11rem, 22%) 1fr; gap: 24px; padding: 12px 16px; border-top: 1px solid var(--rule); }
+.catalog li div:first-child { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.catalog li div:first-child > span:last-child { white-space: nowrap; color: var(--muted); }
+.catalog li div { min-width: 0; overflow-wrap: anywhere; }
+.catalog p { margin: 2px 0 0; color: var(--secondary); }
+.catalog strong { font-size: 14px; }
+dl { display: grid; grid-auto-columns: 1fr; grid-auto-flow: column; margin: 0; }
+dl div { padding: 12px 16px; border-inline-end: 1px solid var(--rule); }
+dl div:last-child { border: none; }
+dt { font-size: 14px; color: var(--secondary); }
+dd { margin: 0; font-size: 21px; font-weight: 600; }
+.font-mono-data, time { font-family: var(--mono); font-variant-numeric: tabular-nums; font-variant-ligatures: none; }
+time { font-size: .9em; }
+@media (max-width: 640px) {
+  .mast { display: block; padding-top: 12px; }
+  nav { justify-content: flex-start; flex-wrap: wrap; margin-top: 8px; }
+  nav a { padding: 8px; font-size: 14px; }
+  .update { gap: 4px; }
+  .update span { width: 100%; }
+  th, td { padding: 8px 10px; }
+  table { min-width: 32rem; }
+  .catalog li { display: block; padding: 12px; }
+  .catalog li div:first-child { margin-bottom: 4px; }
+  dl { grid-template-columns: 1fr 1fr; grid-auto-flow: row; }
+  dl div { padding: 8px 12px; }
+  dl div:nth-child(even) { border-inline-end: 0; }
+  dl div:nth-child(n+3) { border-top: 1px solid var(--rule); }
+}
+@media print { header, .update span, .heading a { display: none; } main { max-width: none; } .scroll { overflow: visible; } }

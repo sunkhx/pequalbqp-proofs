@@ -3,3 +3,7 @@ lean/.lake/
 node_modules/
 *.olean
 .pbqp-state/
+__pycache__/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
