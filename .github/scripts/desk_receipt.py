@@ -60,11 +60,37 @@ def final_proof(base, tip):
 
 
 def verify_intake(base, head, proof):
-    span = proof_range(head)
-    if not span or span[0] != base:
-        raise ValueError('Desk requires a linear proof addition and edits directly on the verified base')
-    if final_proof(base, head) != dict(base=base, path=proof['path'], sha256=proof['sha256']):
+    expected = dict(path=proof['path'], sha256=proof['sha256'])
+    if final_proof(base, head) != dict(base=base, **expected):
         raise ValueError('Git proof disagrees with the kernel intake')
+    tip, target = head, base
+    depth = 0
+    while len(parents := commit(tip)[1]) == 2:
+        # The standalone close-event sender never imports the source tree. Only
+        # this acceptance job reads a helper, from its trusted base checkout.
+        if depth == 0:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from desk.base_refresh import MAX_REFRESHES, only_other_additions
+        previous, new_base = parents
+        depth += 1
+        if depth > MAX_REFRESHES or target != new_base:
+            raise ValueError('invalid proof refresh parents or depth')
+        prior_parents = commit(previous)[1]
+        if len(prior_parents) == 2:
+            prior_base = prior_parents[1]
+        else:
+            span = proof_range(previous)
+            if not span:
+                raise ValueError('refresh must preserve an original linear proof submission')
+            prior_base = span[0]
+        if (final_proof(prior_base, previous) != dict(base=prior_base, **expected)
+                or not only_other_additions(git, prior_base, new_base, proof['path'])):
+            raise ValueError('refresh changed proof bytes or a frozen base input')
+        tip, target = previous, prior_base
+    span = proof_range(tip)
+    if not span or span[0] != target:
+        raise ValueError('Desk requires a linear proof addition and edits directly on the verified base')
+    return dict(head=tip, base=target) if depth else None
 
 
 def needs_range(merge):
@@ -138,6 +164,10 @@ def receipt(kind, event, env):
     action = event['action']
     if kind == 'seen' and action in ('opened', 'synchronize'):
         data = dict(common, seen_at=epoch(pr['created_at'] if action == 'opened' else pr['updated_at']))
+        if lid := lease_id(pr):
+            # GitHub supplied the immutable refs and PR author; user text alone
+            # cannot establish a submission, its time, or its base.
+            data['submission'] = dict(lease_id=lid, base=pr['base']['sha'], opened_at=epoch(pr['created_at']))
         if env.get('SEEN_OBJECTS') == 'true':
             evidence = pending(pr)
             if evidence:
@@ -162,7 +192,8 @@ def receipt(kind, event, env):
             proof['reduction'] = json.loads(env['REDUCTION_JSON'])
         elif env.get('REQUIRE_REDUCTION') == 'true' and Path(proof['path']).name.startswith('R_'):
             raise ValueError('missing kernel reduction evidence')
-        verify_intake(pr['base']['sha'], pr['head']['sha'], proof)
+        if anchor := verify_intake(pr['base']['sha'], pr['head']['sha'], proof):
+            proof['refresh_of'] = anchor
         return dict(common, base=pr["base"]["sha"], head_seen_at=epoch(pr["updated_at"]), **proof)
     if kind != "merged" or event["action"] != "closed" or pr["merged"] is not True:
         raise ValueError("unexpected event for Desk receipt")

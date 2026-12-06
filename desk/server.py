@@ -196,7 +196,12 @@ class Application:
                 "invalid lease ID",
             )
             if path == "/desk/lease":
-                return self.ledger.lease(c, lid, actor, now)
+                view = self.ledger.lease(c, lid, actor, now)
+                if set(args) != {'id'}:
+                    required(set(args) == {'id', 'pr', 'head', 'base'} and re.fullmatch('[1-9][0-9]{0,17}', args['pr'])
+                             and all(re.fullmatch('[0-9a-f]{40}', args[k]) for k in ('head', 'base')), 'invalid refresh query')
+                    view['refresh_eligible'] = self.ledger.refresh_eligible(c, lid, actor['id'], int(args['pr']), args['head'], args['base'])
+                return view
             reason = args.get("reason") if path == "/desk/release" else None
             if path == "/desk/release":
                 required(isinstance(reason, str), "release reason is required")

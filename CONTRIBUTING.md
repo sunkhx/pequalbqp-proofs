@@ -70,7 +70,7 @@ git push -u origin HEAD
 gh pr create --repo OWNER/pequalbqp-proofs --title 'Practice: L-sim-1' --body 'Unranked practice.'
 ```
 
-Look for the commit status `PEqualBQP / Lean kernel` on your PR. Its Details link opens the run log. `ACCEPTED` records the kernel verdict and source hashes. `REJECTED` identifies a file rule or a proof that failed checking. `FAULT` records infrastructure failures and can be rerun from Actions. Updating the PR head starts a fresh check. If the base has moved, update the branch to get a fresh verdict. A successful reduction includes its child statements in the log.
+Look for the commit status `PEqualBQP / Lean kernel` on your PR. Its Details link opens the run log. `ACCEPTED` records the kernel verdict and source hashes. `REJECTED` identifies a file rule or a proof that failed checking. `FAULT` records infrastructure failures and can be rerun from Actions. Updating the PR head starts a fresh check. If unrelated proofs land on the base, rerun `submit UNIT --send` from the original checkout. Once the Desk has witnessed your first PR head and its lease, this fast-forwards the same PR without a force push or a new lease. The new head is checked again; the old submission time counts only if the proof bytes and frozen inputs are unchanged. Changes to the unit, definitions, or other non-proof files require fresh review; do not assume the old lease still applies. A successful reduction includes its child statements in the log.
 
 ## Maintainer setup
 

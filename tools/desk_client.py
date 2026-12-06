@@ -21,7 +21,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # The CLI runs under python -I.
-from desk import quantum_claim, frozen  # noqa: E402
+from desk import base_refresh, quantum_claim, frozen  # noqa: E402
 
 VERIFY = 'https://github.com/login/device'
 LIMIT = 1024 * 1024
@@ -568,7 +568,7 @@ def _existing_pr(repo, base, fork, branch, head, lid):
             if (source['ref'] != branch or (source.get('repo') or {}).get('full_name', '').lower() != fork.lower()
                     or target['ref'] != base or target['repo']['full_name'].lower() != repo.lower()):
                 continue
-            if source['sha'] != head:
+            if source['sha'] not in (head if isinstance(head, set) else {head}):
                 if pr['state'] == 'open':
                     raise DeskError('An open PR for this branch reports a different head. Retry after it updates.')
                 continue
@@ -625,12 +625,15 @@ def _checked_proof(unit, record, requested, head, *, private_index=False):
     return mode, rel
 
 
-def _prepare_commit(unit, record, mode, rel, base_sha, branch):
+def _prepare_commit(unit, record, mode, rel, base_sha, branch, *, previous=None):
     """Stage the checked file against the exact base in a private temporary index."""
     ref = 'refs/heads/' + branch
     existing = _git('for-each-ref', '--format=%(objectname)', ref).decode().strip()
+    parents = [previous, base_sha] if previous else [base_sha]
     if existing:
         _checked_proof(unit, record, mode, existing, private_index=True)
+        if _git('show', '-s', '--format=%P', existing).decode().split() != parents:
+            raise DeskError('Prepared proof branch has unexpected parents; no remote changes were made.')
         return existing
     if subprocess.run(['git', '-C', ROOT, 'cat-file', '-e', base_sha + '^{commit}'],
                       stderr=subprocess.DEVNULL).returncode:
@@ -646,7 +649,7 @@ def _prepare_commit(unit, record, mode, rel, base_sha, branch):
         blob = stage('hash-object', '-w', '--stdin', data=proof)
         stage('update-index', '--add', '--cacheinfo', f'100644,{blob},{rel}')
         tree = stage('write-tree')
-        head = stage('commit-tree', tree, '-p', base_sha, '-m', unit['id'])
+        head = stage('commit-tree', tree, *(arg for p in parents for arg in ('-p', p)), '-m', unit['id'])
     # Never replace a contributor's branch. Leave their worktree and index intact.
     _checked_proof(unit, record, mode, head, private_index=True)
     _git('update-ref', ref, head, '0' * 40)
@@ -741,12 +744,41 @@ def submit(desk, args, unit, *, reclaimed=False):
         fingerprint = hashlib.sha256((lid or 'unleased').encode() + (ROOT / rel).read_bytes()).hexdigest()[:16]
         prefix = f'pbqp/{uid}/{fingerprint}/'
         previous = _git('for-each-ref', '--format=%(refname:strip=2) %(objectname)', 'refs/heads/' + prefix)
-        for line in previous.decode().splitlines():
-            old_branch, old_head = line.split()
+        prepared = dict(line.split() for line in previous.decode().splitlines())
+        for old_branch, first_head in prepared.items():
+            existing = _existing_pr(repo, base, fork, old_branch, set(prepared.values()), lid)
+            if not existing:
+                continue
+            old_head = existing['head']['sha']
             _checked_proof(unit, record, mode, old_head, private_index=True)
-            existing = _existing_pr(repo, base, fork, old_branch, old_head, lid)
-            if existing:
-                return _finish_submit(desk, repo, existing, lease, args.forecast, True)
+            parents = _git('show', '-s', '--format=%P', old_head).decode().split()
+            if existing['state'] == 'open' and parents[-1] != base_sha:
+                # Update only the CLI's own PR branch, by an ordinary fast-forward.
+                # Every refresh remains reachable from the new head; a concurrent or
+                # external branch change is never overwritten by a forced push.
+                if lease:
+                    if lease['withdrawn']:
+                        raise DeskError('This unit was withdrawn; cannot refresh the old assignment.')
+                    original_base = old_branch.rsplit('/', 1)[1]
+                    eligibility = desk.request('lease', query=dict(id=lid, pr=existing['number'], head=first_head, base=original_base))
+                    if eligibility.get('refresh_eligible') is not True:
+                        raise DeskError('Desk has not witnessed an eligible original PR head. Wait for its signed observation, then retry.')
+                if subprocess.run(['git', '-C', ROOT, 'cat-file', '-e', base_sha + '^{commit}'], stderr=subprocess.DEVNULL).returncode:
+                    _git('fetch', '--no-tags', f'https://github.com/{repo}.git', base_sha)
+                if not base_refresh.only_other_additions(_git, parents[-1], base_sha, rel):
+                    raise DeskError('The base changed more than unrelated proof additions; cannot carry the old lease. Recheck and retake the unit.')
+                if int(_git('rev-list', '--count', old_head, '^' + parents[-1])) > base_refresh.MAX_REFRESHES:
+                    raise DeskError('Proof branch reached the automatic refresh limit; request maintainer review.')
+                fresh = _prepare_commit(unit, record, mode, rel, base_sha, prefix + base_sha, previous=old_head)
+                if _git('diff-tree', '-r', '--no-commit-id', '--name-status', base_sha, fresh) != f'A\t{rel}\n'.encode():
+                    raise DeskError('Prepared refresh must add exactly the checked proof.')
+                if _github(base_ref)['object']['sha'] != base_sha:
+                    raise DeskError('Target moved during refresh; rerun submit.')
+                _git('push', '--no-follow-tags', f'https://github.com/{fork}.git', f'{fresh}:refs/heads/{old_branch}')
+                existing = _existing_pr(repo, base, fork, old_branch, fresh, lid)
+                if not existing:
+                    raise DeskError('Waiting for GitHub to confirm the refreshed PR; rerun submit.')
+            return _finish_submit(desk, repo, existing, lease, args.forecast, True)
         branch = prefix + base_sha
         head = _prepare_commit(unit, record, mode, rel, base_sha, branch)
     head_ref = f'repos/{fork}/git/ref/heads/{branch}'

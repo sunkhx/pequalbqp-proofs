@@ -411,6 +411,7 @@ for code in range(int(sys.argv[1]), int(sys.argv[2])):
             dict(
                 common,
                 kind="accepted",
+                environment=self.ledger.environment,
                 unit=uid,
                 statement_sha256=digest(self.ledger.units[uid]["statement"]),
                 head_seen_at=self.now,

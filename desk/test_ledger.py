@@ -55,6 +55,7 @@ class DeskTests(unittest.TestCase):
             dict(
                 common,
                 kind="accepted",
+                environment=self.ledger.environment,
                 unit=uid,
                 run_id=100 + pr,
                 head_seen_at=opened,
@@ -227,6 +228,37 @@ class DeskTests(unittest.TestCase):
         self.now += 4000
         self.assertIsNotNone(self.take(BOB, uid)["gap"])
         self.assertEqual(self.board()["total_points"], 48)
+
+    def test_submitted_handback_never_collides_with_the_next_grant_timestamp(self):
+        uid = 'L-fnd-1'
+        lid = self.take(unit=uid)['lease']['id']
+        self.now += 10
+        opened = self.now
+        self.update(ALICE, lid, 'submitted')
+        self.assertEqual(self.take(BOB, uid)['retry_after_s'], 1)
+        self.now += 1
+        self.assertIsNotNone(self.take(BOB, uid)['lease'])
+        a, m = self.receipts(uid, lid, opened=opened)
+        self.receipt(m)
+        self.assertEqual(self.receipt(a)['points'], 65)
+
+    def test_grant_freezes_proof_environment_without_rewriting_legacy_history(self):
+        uid = 'L-fnd-1'
+        lid = self.take(unit=uid)['lease']['id']
+        old = self.ledger.environment
+        self.ledger = Ledger(self.db, CATALOG, REPO, environment='e' * 64)
+        with self.ledger.tx() as c:
+            self.assertTrue(self.ledger.lease(c, lid, ALICE, self.now)['withdrawn'])
+        self.now += 10
+        self.assertIsNotNone(self.take(BOB, uid)['lease'])
+        a, m = self.receipts(uid, lid, opened=START + 1)
+        self.receipt(m)
+        self.assertEqual(self.receipt(a)['reason'], 'environment_changed')
+        # Reopening the season never retroactively invents an old grant environment.
+        with self.ledger.tx() as c:
+            c.execute('DELETE FROM lease_environments WHERE lease_id=?', (lid,))
+        self.ledger = Ledger(self.db, CATALOG, REPO, environment=old)
+        self.assertEqual(self.receipt(a)['points'], 65)
 
     def test_late_head_cannot_keep_expired_lease_by_opening_placeholder(self):
         uid = "L-sep-1"

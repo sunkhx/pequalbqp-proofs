@@ -42,7 +42,7 @@ def job(name):
 
 class Receipt(unittest.TestCase):
     def test_accepted_exact_intake_and_author_not_sender(self):
-        with patch.object(desk, 'verify_intake'):
+        with patch.object(desk, 'verify_intake', return_value=None):
             self.assertEqual(desk.receipt("accepted", event(), ENV), dict(COMMON, kind="accepted", base="a" * 40,
                              unit="L-fnd-2", path=PROOF, sha256="d" * 64, statement_sha256="e" * 64, head_seen_at=1767226350))
         with self.assertRaises(ValueError):
@@ -50,7 +50,8 @@ class Receipt(unittest.TestCase):
 
     def test_seen_uses_the_immutable_event_on_delayed_delivery(self):
         for action, timestamp in [('opened', 1767225601), ('synchronize', 1767226350)]:
-            self.assertEqual(desk.receipt('seen', event(action), ENV), dict(COMMON, kind='seen', seen_at=timestamp))
+            self.assertEqual(desk.receipt('seen', event(action), ENV), dict(COMMON, kind='seen', seen_at=timestamp,
+                             submission=dict(base='a'*40, lease_id=LEASE, opened_at=1767225601)))
         for action in ('edited', 'reopened', 'ready_for_review', 'closed'):
             with self.subTest(action=action), self.assertRaises(ValueError):
                 desk.receipt('seen', event(action), ENV)

@@ -153,7 +153,7 @@ class ClientTests(unittest.TestCase):
 
     def copy_repo(self):
         root = self.tmp / 'proofs'
-        for file in ('tools/pbqp.sh', 'tools/desk_client.py', 'tools/file-guard.py', 'desk/quantum_claim.py', 'desk/frozen.py', 'units/season-1.json'):
+        for file in ('tools/pbqp.sh', 'tools/desk_client.py', 'tools/file-guard.py', 'desk/quantum_claim.py', 'desk/frozen.py', 'desk/base_refresh.py', 'units/season-1.json'):
             (root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / file, root / file)
         self.enter_patch(patch.object(client, 'ROOT', root))
@@ -561,6 +561,43 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(releases, [dict(lease=self.lid, reason='submitted', forecast=0)] * 2)
         self.assertEqual((git('write-tree'), git('rev-parse', 'HEAD')), (before, self.base_sha))
         self.assertEqual(git('diff', '--name-status', self.base_sha, pushed['head']), 'A\t' + self.rel)
+
+        # Another author's different unit lands. --send fast-forwards the SAME
+        # PR after release, with the checked bytes and untouched local index.
+        original, branch = pushed['head'], pushed['branch']
+        with patch.dict(os.environ, GIT_INDEX_FILE=str(self.tmp / 'other-index')):
+            git('read-tree', self.base_sha)
+            unrelated = root / client.OUTSIDE / 'L_sim_1.lean'
+            unrelated.write_text('unrelated proof')
+            git('add', '--', str(unrelated))
+            advanced = git('commit-tree', git('write-tree'), '-p', self.base_sha, '-m', 'first author')
+        self.lease['live'] = False
+        self.responses[f'repos/{self.repo}/git/ref/heads/{self.base}'] = {'object': {'sha': advanced}}
+        self.pr['base']['sha'] = advanced
+        ready = False
+        def check_original(route, **opts):
+            self.assertEqual(route, 'lease')  # No second release/beat/forecast.
+            if 'pr' in opts['query']:
+                self.assertEqual(opts['query'], dict(id=self.lid, pr=17, head=original, base=self.base_sha))
+                return dict(self.lease, refresh_eligible=ready)
+            return self.lease
+        def refresh_git(*args):
+            result = local_git(*args)
+            if args[0] == 'push':
+                self.pr['head'].update(ref=pushed['branch'], sha=pushed['head'])
+            return result
+        with patch.object(client, '_git', side_effect=refresh_git), patch.object(client, '_github', side_effect=api), \
+                patch.object(self.desk, 'request', side_effect=check_original):
+            with self.assertRaisesRegex(client.DeskError, 'witness'):
+                self.cli('submit', self.uid, '--send')
+            self.assertEqual(pushed['head'], original)
+            ready = True
+            for _ in range(2):
+                self.assertIn('/pull/17', self.cli('submit', self.uid, '--send'))
+        self.assertEqual((pushed['branch'], len(self.payloads)), (branch, 1))
+        self.assertEqual(git('show', '-s', '--format=%P', pushed['head']), original + ' ' + advanced)
+        self.assertEqual(git('diff', '--name-status', advanced, pushed['head']), 'A\t' + self.rel)
+        self.assertEqual((git('write-tree'), git('rev-parse', 'HEAD')), (before, self.base_sha))
 
     def test_unleased_submission_publishes_without_claiming_or_returning_a_lease(self):
         self.submit_fixture()

@@ -5,7 +5,7 @@ import json
 
 from . import pages
 from .forecasts import POINTS as FORECAST_POINTS
-from .ledger import ACTIVE, DeskError, digest, required
+from .ledger import ACTIVE, CURRENT_ENV, DeskError, digest, required
 from .pending import wait_until
 
 
@@ -97,7 +97,7 @@ def public_read(ledger, path, query, now):
             busy = {
                 (r["unit_id"], r["goal"])
                 for r in c.execute(
-                    f"SELECT unit_id,goal FROM leases WHERE {ACTIVE}", (now,)
+                    f"SELECT unit_id,goal FROM leases WHERE {ACTIVE} AND {CURRENT_ENV}", (now, ledger.environment)
                 )
             }
             units = []
@@ -112,7 +112,7 @@ def public_read(ledger, path, query, now):
                     status = 'withdrawn'
                 elif ledger.closed(c, uid, study):
                     status = "landed"
-                elif wait_until(c, uid, goal, now):
+                elif wait_until(c, uid, goal, now, ledger.environment):
                     status = "pr_pending"
                 elif (uid, goal) in busy:
                     status = "leased"

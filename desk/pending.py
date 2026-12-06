@@ -42,13 +42,14 @@ def observe(c, e, at):
     )
 
 
-def wait_until(c, unit, goal, now):
+def wait_until(c, unit, goal, now, environment):
     row = c.execute(
         """SELECT MAX(a.at) FROM pr_activity a
         WHERE a.kind='seen' AND a.unit_id=? AND a.goal=? AND a.at>?
+        AND NOT EXISTS(SELECT 1 FROM lease_environments x WHERE x.lease_id=a.lease_id AND x.environment<>?)
         AND NOT EXISTS(SELECT 1 FROM receipts m WHERE m.kind='merged' AND m.pr=a.pr)
         AND NOT EXISTS(SELECT 1 FROM pr_activity later WHERE later.pr=a.pr
             AND (later.at,later.run_id,later.kind='closed') > (a.at,a.run_id,0))""",
-        (unit, goal, now - WAIT),
+        (unit, goal, now - WAIT, environment),
     ).fetchone()
     return row[0] + WAIT if row[0] is not None else 0

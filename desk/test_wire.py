@@ -105,6 +105,7 @@ class WireTest(unittest.TestCase):
                 "GITHUB_RUN_ID": "55",
                 "UNIT": uid,
                 "PROOF_PATH": str(path),
+                "PROOF_ENVIRONMENT": ledger.environment,
                 "PROOF_SHA256": sha256(path.read_bytes()).hexdigest(),
                 "STATEMENT_SHA256": sha256(
                     ledger.units[uid]["statement"].encode()

@@ -32,6 +32,7 @@ PREFIX = "lean/PEqualBQP/Outside/"
 PAID = "EXISTS (SELECT 1 FROM contributions WHERE lease_id=leases.id AND points>0)"
 # A new grant is final for dispatch even if a replay later revokes the old payout.
 SUPERSEDED = f"EXISTS (SELECT 1 FROM leases newer WHERE {REASSIGNMENT})"
+CURRENT_ENV = 'NOT EXISTS (SELECT 1 FROM lease_environments x WHERE x.lease_id=leases.id AND x.environment<>?)'
 HEAD_START = 30 * 60
 ACTIVE = f"ended IS NULL AND expires_at>? AND NOT {PAID} AND NOT {SUPERSEDED}"
 
@@ -62,6 +63,9 @@ CREATE TABLE IF NOT EXISTS leases (
  model TEXT NOT NULL, price INTEGER NOT NULL, goal TEXT NOT NULL, issued_at INTEGER NOT NULL,
  expires_at INTEGER NOT NULL, ended INTEGER, reason TEXT
 );
+CREATE TABLE IF NOT EXISTS lease_environments (
+ lease_id TEXT PRIMARY KEY REFERENCES leases(id), environment TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS parallel_claims (
  incumbent TEXT NOT NULL, challenger TEXT NOT NULL, PRIMARY KEY(incumbent,challenger)
 );
@@ -78,6 +82,11 @@ CREATE TABLE IF NOT EXISTS acceptance_runs (
 CREATE TABLE IF NOT EXISTS head_witnesses (
  pr INTEGER NOT NULL, head TEXT NOT NULL, actor_id INTEGER NOT NULL, seen_at INTEGER NOT NULL,
  run_id INTEGER NOT NULL, PRIMARY KEY(pr,head,actor_id)
+);
+CREATE TABLE IF NOT EXISTS submitted_heads (
+ pr INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL, actor_id INTEGER NOT NULL,
+ lease_id TEXT NOT NULL, opened_at INTEGER NOT NULL, seen_at INTEGER NOT NULL,
+ PRIMARY KEY(pr,head,base,actor_id,lease_id,opened_at)
 );
 CREATE TABLE IF NOT EXISTS receipt_disputes (
  pr INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
@@ -194,6 +203,8 @@ class Ledger:
         return (
             unit is None
             or digest(unit["statement"]) != lease["goal"]
+            or c.execute('SELECT 1 FROM lease_environments WHERE lease_id=? AND environment<>?',
+                         (lease['id'], self.environment)).fetchone() is not None
             or self.closed(c, unit["id"], study)
         )
 
@@ -228,6 +239,12 @@ class Ledger:
             "withdrawn": withdrawn,
         } | report
 
+    def refresh_eligible(self, c, lid, actor_id, pr, head, base):
+        lease = c.execute('SELECT * FROM leases WHERE id=? AND actor_id=?', (lid, actor_id)).fetchone()
+        return bool(lease and any(covered(c, lease, r['opened_at'], r['seen_at']) for r in c.execute(
+            '''SELECT opened_at,seen_at FROM submitted_heads WHERE pr=? AND actor_id=? AND lease_id=? AND head=? AND base=?''',
+            (pr, actor_id, lid, head, base))))
+
     def capacity(self, c, actor, now, study=None):
         study = study or self.study(c)
         catalog = self.units | study.admitted
@@ -259,14 +276,19 @@ class Ledger:
         # against someone bringing a proof. PR holds and cooldowns are independent.
         until = f"issued_at+{HEAD_START}" if finished else "expires_at"
         busy = c.execute(
-            f"SELECT max({until}) FROM leases WHERE unit_id=? AND goal=? AND {ACTIVE}",
-            (uid, goal, now),
+            f"SELECT max({until}) FROM leases WHERE unit_id=? AND goal=? AND {ACTIVE} AND {CURRENT_ENV}",
+            (uid, goal, now, self.environment),
         ).fetchone()[0]
         cool = c.execute(
             "SELECT max(ended)+? FROM leases WHERE actor_id=? AND unit_id=? AND reason IN ('other','out_of_time')",
             (COOLDOWN, actor["id"], uid),
         ).fetchone()[0]
-        return max(busy or 0, cool or 0, pending.wait_until(c, uid, goal, now))
+        # GitHub dates have one-second precision. Don't issue a competing grant
+        # in the same clock tick as a submission handback: a delayed witness for
+        # the original proof must remain distinguishable from the new grant.
+        boundary = c.execute("SELECT max(ended)+1 FROM leases WHERE unit_id=? AND ended>=? AND reason='submitted'",
+                             (uid, now)).fetchone()[0]
+        return max(busy or 0, cool or 0, boundary or 0, pending.wait_until(c, uid, goal, now, self.environment))
 
     def next(
         self,
@@ -390,7 +412,7 @@ class Ledger:
                 # Snapshot the specific live claims *before* inserting this grant.
                 # Older settled/superseded claims must never revive on receipt replay.
                 c.execute(f"""INSERT INTO parallel_claims SELECT id,? FROM leases
-                    WHERE unit_id=? AND goal=? AND {ACTIVE}""", (lid, uid, goal, now))
+                    WHERE unit_id=? AND goal=? AND {ACTIVE} AND {CURRENT_ENV}""", (lid, uid, goal, now, self.environment))
             c.execute(
                 "INSERT INTO leases VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)",
                 (
@@ -405,6 +427,7 @@ class Ledger:
                     now + WINDOW,
                 ),
             )
+            c.execute('INSERT INTO lease_environments VALUES(?,?)', (lid, self.environment))
             return result(lid, uid)
         # Alternatives are suggestions, not grants. A targeted follow-up must be able to take them.
         target = catalog.get(unit, {})
@@ -518,17 +541,33 @@ class Ledger:
                 WHERE excluded.seen_at < head_witnesses.seen_at""",
                 (e["pr"], e["head"], e["actor_id"], e["seen_at"], e["run_id"]),
             ).rowcount
+            if 'submission' in e:
+                s = e['submission']
+                required(isinstance(s, dict) and set(s) == {'lease_id', 'base', 'opened_at'}
+                         and isinstance(s['lease_id'], str) and re.fullmatch('[a-f0-9]{32}', s['lease_id'])
+                         and isinstance(s['base'], str) and re.fullmatch('[a-f0-9]{40}', s['base'])
+                         and type(s['opened_at']) is int and 0 < s['opened_at'] <= at, 'invalid original PR witness')
+                changed += c.execute('''INSERT INTO submitted_heads VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT DO UPDATE SET seen_at=excluded.seen_at WHERE excluded.seen_at < submitted_heads.seen_at''',
+                    (e['pr'], e['head'], s['base'], e['actor_id'], s['lease_id'], s['opened_at'], at)).rowcount
             if changed:
+                # An earlier original head can authorize a later, verified refresh
+                # on the same PR. Its signed observation can arrive after the merge.
                 merged = c.execute(
-                    "SELECT unit_id FROM receipts WHERE kind='merged' AND pr=? AND head=?",
-                    (e["pr"], e["head"]),
+                    "SELECT unit_id FROM receipts WHERE kind='merged' AND pr=?",
+                    (e["pr"],),
                 ).fetchone()
                 if merged:
                     self.project(c, merged[0])
             return {"state": "witnessed"}
         uid, cut = self.parse_path(e["path"])
         if k == "accepted":
-            if 'environment' in e or frozen.CHILD.fullmatch(uid):
+            if 'refresh_of' in e:
+                anchor = e['refresh_of']
+                required(isinstance(anchor, dict) and set(anchor) == {'head', 'base'} and all(
+                    isinstance(anchor[k], str) and re.fullmatch('[a-f0-9]{40}', anchor[k]) and anchor[k] != e[k]
+                    for k in ('head', 'base')), 'invalid proof refresh anchor')
+            if 'environment' in e or 'refresh_of' in e or frozen.CHILD.fullmatch(uid):
                 required(isinstance(e.get('environment'), str) and frozen.HEX.fullmatch(e['environment']), 'invalid proof environment')
             if 'answer' in e:
                 answer = e['answer']
@@ -697,10 +736,23 @@ class Ledger:
                 # Both the PR and the accepted head must arrive during the lease.
                 # GitHub event clocks count, never Git author dates or CI latency.
                 seen = min(a["head_seen_at"], first_seen or a["head_seen_at"])
+                if anchor := a.get('refresh_of'):
+                    # The signer proved that every intervening base only added
+                    # other units and every proof byte stayed the same. Only a
+                    # GitHub observation for this PR, actor, lease AND original
+                    # immutable refs can inherit the original submission time.
+                    original = c.execute('''SELECT seen_at FROM submitted_heads WHERE
+                        pr=? AND actor_id=? AND lease_id=? AND head=? AND base=? AND opened_at=?''',
+                        (m['pr'], m['actor_id'], lease['id'], anchor['head'], anchor['base'], m['opened_at'])).fetchone()
+                    if original:
+                        seen = min(seen, original['seen_at'])
                 if seen > m["merged_at"] or not covered(c, lease, m["opened_at"], seen):
                     reason = "not_live_at_submission"
                 elif lease["goal"] != a["statement_sha256"]:
                     reason = "statement_changed"
+                elif c.execute('SELECT 1 FROM lease_environments WHERE lease_id=? AND environment IS NOT ?',
+                               (lease['id'], a.get('environment'))).fetchone():
+                    reason = 'environment_changed'
                 elif not lease["price"]:
                     reason = "practice"
                 elif lease["id"] in paid:

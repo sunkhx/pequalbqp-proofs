@@ -86,6 +86,7 @@ class Discovery(unittest.TestCase):
                 dict(
                     common,
                     kind="accepted",
+                    environment=self.ledger.environment,
                     unit=unit,
                     head_seen_at=1001,
                     run_id=1,

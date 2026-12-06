@@ -144,6 +144,7 @@ class FinishedClaimsTests(unittest.TestCase):
             lease = self.next('kind=' + kind)
             self.assertEqual(lease['unit_id'], expected)
             self.request('release', {'lease': lease['id'], 'reason': 'submitted'})
+            self.now += 1
 
 
 class SelectionClientTests(unittest.TestCase):

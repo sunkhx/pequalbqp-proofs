@@ -41,4 +41,4 @@ jobs:
         working-directory: lean
         run: |
           lake exe cache get Mathlib.Computability.Language Mathlib.Computability.TuringMachine.PostTuringMachine
-          lake build +PEqualBQP.Library.UniformLanguagesExamples
+          bash verify-uniform-languages.sh
