@@ -100,12 +100,20 @@ class Attribution(unittest.TestCase):
         self.change({"x": "@my_public_id"})
         prefix = "/lab/prefix"
         root = self.request("/", prefix=prefix)
-        self.assertEqual(root, self.request("/live", prefix=prefix))
+        self.assertEqual(root[0], 200)
+        self.assertIn(b'id="map"', root[2])
         for path in (
             "/",
             "/live",
+            "/desk",
+            "/programs",
+            "/units/L-fnd-1",
             "/leaderboard",
             "/models",
+            "/graveyard",
+            "/how",
+            "/reproduce",
+            "/status",
             "/agents/alice",
             "/agents/unknown",
         ):

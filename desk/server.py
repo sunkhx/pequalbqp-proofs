@@ -58,6 +58,48 @@ def fields(raw):
     return data
 
 
+def _cookie_lang(env):
+    raw = env.get("HTTP_COOKIE", "")
+    for part in raw.split(";"):
+        name, sep, val = part.strip().partition("=")
+        if sep and name == "pbqp_lang" and val in ("zh", "en"):
+            return val
+    return None
+
+
+def _accept_lang(env):
+    raw = env.get("HTTP_ACCEPT_LANGUAGE", "")
+    if not raw:
+        return "zh"
+    best_zh, best_en = -1.0, -1.0
+    for idx, item in enumerate(raw.split(",")[:16]):
+        tag, *params = [p.strip() for p in item.split(";")]
+        primary = tag.lower().split("-", 1)[0]
+        if primary not in ("zh", "en"):
+            continue
+        q = 1.0
+        for p in params:
+            if p.lower().startswith("q="):
+                try:
+                    q = max(0.0, min(1.0, float(p[2:])))
+                except ValueError:
+                    q = 0.0
+        score = q - idx * 1e-4
+        if primary == "zh":
+            best_zh = max(best_zh, score)
+        else:
+            best_en = max(best_en, score)
+    return "en" if best_en > best_zh and best_en > 0 else "zh"
+
+
+def _is_html_path(path):
+    return (
+        path in public.HTML_STATIC_PATHS
+        or path.startswith("/agents/")
+        or path.startswith("/units/")
+    )
+
+
 class Application:
     def __init__(self, ledger, client_id, key, clock=time.time):
         if not client_id or len(key) < 32:
@@ -87,6 +129,9 @@ class Application:
         profile = public.pages.agent_handle(path)
         if profile:
             routes[path] = "GET"
+        unit_page = public.pages.unit_slug(path)
+        if unit_page:
+            routes[path] = "GET"
         if path not in routes:
             raise DeskError(404, "unknown desk endpoint")
         if method != routes[path]:
@@ -100,8 +145,16 @@ class Application:
         required(method == "GET" or not query, "POST options must be in the JSON body")
         required(all(len(v) == 1 for v in query.values()), "duplicate query option")
         args = {k: v[0] for k, v in query.items()}
-        if profile or path in public.ROUTES:
-            return public.public_read(self.ledger, path, args, int(self.clock()))
+        if profile or unit_page or path in public.ROUTES:
+            lang = _cookie_lang(env) or _accept_lang(env)
+            if _is_html_path(path) and "lang" in args:
+                chosen = args.pop("lang")
+                required(chosen in ("zh", "en"), "lang must be zh or en")
+                lang = chosen
+                env["_pbqp_set_lang"] = chosen
+            return public.public_read(
+                self.ledger, path, args, int(self.clock()), lang=lang
+            )
         raw = post_body(env) if method == "POST" else None
         if path == "/desk/receipts":
             signed(raw, env, self.key, int(self.clock()))
@@ -232,22 +285,56 @@ class Application:
             logging.exception("desk request failed")
             status, result = 500, {"error": "desk unavailable"}
         path = env["PATH_INFO"]
-        if status >= 400 and (path in ("/", "/live", "/leaderboard", "/models") or path.startswith("/agents/")):
-            result = public.pages.error_page(status)
+        set_lang = env.pop("_pbqp_set_lang", None)
+        html_lang = set_lang or _cookie_lang(env) or _accept_lang(env)
+        if status >= 400 and _is_html_path(path):
+            result = public.pages.error_page(status, lang=html_lang)
         cache = "no-store"
+        extra_headers = [("X-Content-Type-Options", "nosniff")]
         if path == public.pages.FONT_PATH and isinstance(result, bytes):
             out, content_type, cache = result, "font/woff2", "public, max-age=86400"
+        elif isinstance(result, public.pages.JsAsset):
+            out, content_type, cache = (
+                result.encode("utf-8"),
+                "text/javascript; charset=utf-8",
+                "public, max-age=3600",
+            )
+        elif isinstance(result, public.pages.SvgAsset):
+            out, content_type, cache = (
+                result.encode("utf-8"),
+                "image/svg+xml; charset=utf-8",
+                "public, max-age=86400",
+            )
+        elif isinstance(result, public.pages.Xml):
+            out, content_type = (
+                result.encode("utf-8"),
+                "application/atom+xml; charset=utf-8",
+            )
         elif isinstance(result, public.pages.Html):
-            out, content_type = result.body(env.get('SCRIPT_NAME', '')), 'text/html; charset=utf-8'
+            out, content_type = (
+                result.body(env.get("SCRIPT_NAME", "")),
+                "text/html; charset=utf-8",
+            )
+            extra_headers.append(("Vary", "Accept-Language, Cookie"))
+            if set_lang in ("zh", "en"):
+                extra_headers.append(
+                    (
+                        "Set-Cookie",
+                        f"pbqp_lang={set_lang}; Path=/; SameSite=Lax; Max-Age=2592000",
+                    )
+                )
         elif isinstance(result, str):
-            out, content_type = result.encode(), 'text/plain; charset=utf-8'
+            out, content_type = result.encode(), "text/plain; charset=utf-8"
         else:
             out = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
             content_type = "application/json; charset=utf-8"
+        if path in public.PUBLIC_CORS_PATHS and status < 500:
+            extra_headers.append(("Access-Control-Allow-Origin", "*"))
         headers = [
             ("Content-Type", content_type),
             ("Content-Length", str(len(out))),
             ("Cache-Control", cache),
+            *extra_headers,
         ]
         start_response(f"{status} {HTTPStatus(status).phrase}", headers)
         return [out]
