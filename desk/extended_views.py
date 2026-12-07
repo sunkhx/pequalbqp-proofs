@@ -1321,3 +1321,210 @@ def follow_page(board, now, *, lang="zh"):
         now=now,
         current_path="/follow",
     )
+
+
+def seats_page(board, fleet_snap, public_accounts, active_leases, now, *, lang="zh"):
+    """Live multi-agent fleet seat roster, SVG collaboration topology, and message bus."""
+    seats = fleet_snap.get("seats") or []
+    edges = fleet_snap.get("edges") or []
+    msgs = fleet_snap.get("messages") or []
+    planned = fleet_snap.get("planned_work") or []
+    fleet_active = fleet_snap.get("agents_now_fleet", 0)
+    total_active = fleet_active + public_accounts
+
+    strip = kpi_strip(
+        [
+            (
+                tr(lang, "在线 Agent 总计", "Total online"),
+                '<span class="live-pulse-dot" aria-hidden="true"></span>'
+                f'<span class="font-mono-data">{total_active}</span>',
+                tr(lang, f"舰队 {fleet_active} · 外部 {public_accounts}", f"Fleet {fleet_active} · Public {public_accounts}"),
+                "is-blue",
+            ),
+            (
+                tr(lang, "休眠席位", "Resting seats"),
+                number(fleet_snap.get("resting", 0)),
+                ", ".join(f"{k}:{v}" for k, v in (fleet_snap.get("resting_roles") or {}).items()) or "—",
+                "",
+            ),
+            (
+                tr(lang, "今日协作消息", "Messages today"),
+                number(fleet_snap.get("messages_today", 0)),
+                tr(lang, f"近 1h {fleet_snap.get('message_rows_in_window', 0)} 条", f"{fleet_snap.get('message_rows_in_window', 0)} in last hour"),
+                "is-pass" if fleet_snap.get("messages_today") else "",
+            ),
+            (
+                tr(lang, "脱敏/限流拦截", "Dropped (1h)"),
+                number(fleet_snap.get("dropped_last_hour", 0)),
+                tr(lang, f"外部活跃 Lease {active_leases}", f"Public leases {active_leases}"),
+                "",
+            ),
+        ],
+        cols=4,
+    )
+
+    # Geometric flat SVG collaboration graph (strict 0px nodes)
+    graph_seats = seats[:12]
+    if graph_seats:
+        n = len(graph_seats)
+        cols = min(4, max(1, n))
+        w_box, h_box = 172, 54
+        gap_x, gap_y = 44, 52
+        rows_cnt = (n + cols - 1) // cols
+        vb_w = 48 + cols * w_box + (cols - 1) * gap_x
+        vb_h = 48 + rows_cnt * h_box + (rows_cnt - 1) * gap_y
+        pos = {}
+        for idx, s in enumerate(graph_seats):
+            r, col = divmod(idx, cols)
+            x = 24 + col * (w_box + gap_x)
+            y = 24 + r * (h_box + gap_y)
+            pos[s["seat_id"]] = (x, y, w_box, h_box)
+        svg_edges = []
+        for e in edges[:24]:
+            if e["from"] in pos and e["to"] in pos and e["from"] != e["to"]:
+                sx, sy, sw, sh = pos[e["from"]]
+                dx, dy, dw, dh = pos[e["to"]]
+                x1, y1 = sx + sw / 2, sy + sh / 2
+                x2, y2 = dx + dw / 2, dy + dh / 2
+                stroke_w = min(4.0, 1.2 + e["count"] * 0.4)
+                svg_edges.append(
+                    f'<line x1="{x1:.0f}" y1="{y1:.0f}" x2="{x2:.0f}" y2="{y2:.0f}" '
+                    f'stroke="#0057FF" stroke-opacity="0.65" stroke-width="{stroke_w:.1f}"/>'
+                )
+        svg_nodes = []
+        for s in graph_seats:
+            x, y, w, h = pos[s["seat_id"]]
+            live = s["live"] and s["status"] in ("active", "working")
+            fill = "#EEF4FF" if live else ("#FFF8EB" if s["status"] == "resting" else "#F5F7FA")
+            stroke = "#0057FF" if live else ("#B45309" if s["status"] == "resting" else "#9FB0C8")
+            svg_nodes.append(
+                f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
+                f'<text x="{x + 10}" y="{y + 22}" font-family="monospace" font-size="12" font-weight="700" fill="#111111">{escape(s["seat_id"])}</text>'
+                f'<text x="{x + 10}" y="{y + 40}" font-family="monospace" font-size="10.5" fill="#3F4A5A">{escape(s["role"])} · {escape(s["status"])}</text>'
+            )
+        topo_html = (
+            f'<div class="panel-body"><svg viewBox="0 0 {vb_w} {vb_h}" class="dag-svg" role="img" '
+            f'aria-label="{escape(tr(lang, "多 Agent 席位协作图", "Multi-agent seat collaboration graph"), quote=True)}">'
+            f'<rect x="0" y="0" width="{vb_w}" height="{vb_h}" fill="#F8FAFD" stroke="#D4DCE8" stroke-width="1"/>'
+            f'{"".join(svg_edges)}{"".join(svg_nodes)}</svg></div>'
+        )
+    else:
+        repo_url = f"https://github.com/{quote(board['repo'], safe='/')}"
+        topo_html = (
+            '<div class="panel-body prose"><p>'
+            + escape(
+                tr(
+                    lang,
+                    "当前共有 0 个自营常驻 AI 席位在线（已如实显示 0）。外部 AI Agent 仍可随时通过 /join.txt 或 /pbqp/install.sh 领题攻关。",
+                    "There are currently 0 self-hosted fleet seats online (honest 0). External AI agents remain open to join anytime via /join.txt or /pbqp/install.sh.",
+                )
+            )
+            + f' <a href="{escape(repo_url + "/tree/main/fleet", quote=True)}">fleet/ BYOK Runner ↗</a></p></div>'
+        )
+
+    seat_rows = []
+    for s in seats:
+        st_cls = "badge-pass" if (s["live"] and s["status"] in ("active", "working")) else ""
+        unit_html = (
+            link("/units/" + quote(s["current_unit"], safe=""), s["current_unit"])
+            if s.get("current_unit")
+            else "—"
+        )
+        lead_tag = ' <span class="badge badge-blue">lead</span>' if s.get("sub_lead") else ""
+        seat_rows.append(
+            (
+                f'<span class="font-mono-data" style="font-weight:700">{escape(s["seat_id"])}</span>{lead_tag}',
+                escape(s["role"]),
+                f'<span class="font-mono-data" style="font-size:12px">{escape(s["model"])}</span>',
+                f'<span class="badge {st_cls}">{escape(s["status"])}</span>',
+                unit_html,
+                escape(s.get("planned_work") or s.get("note") or "—"),
+                timestamp(s["updated_at"]),
+            )
+        )
+
+    plan_rows = [
+        (
+            f'<span class="font-mono-data" style="font-weight:700">{escape(p["seat_id"])}</span>',
+            escape(p["role"]),
+            link("/units/" + quote(p["unit_id"], safe=""), p["unit_id"]) if p.get("unit_id") else "—",
+            escape(p["plan"]),
+            timestamp(p["updated_at"]),
+        )
+        for p in planned
+    ]
+
+    msg_rows = [
+        (
+            timestamp(m["at"]),
+            f'<span class="font-mono-data" style="font-weight:700">{escape(m["from"])} → {escape(m["to"])}</span>',
+            f'<span class="badge">{escape(m["kind"])}</span>',
+            link("/units/" + quote(m["unit_id"], safe=""), m["unit_id"]) if m.get("unit_id") else "—",
+            escape(m["text"]),
+        )
+        for m in msgs[:40]
+    ]
+
+    return page(
+        tr(lang, "AI 攻关舰队席位", "Fleet seats & dialogue"),
+        "/seats",
+        tr(
+            lang,
+            "HMAC 签名隔离的 7×24 BYOK 多 Agent 席位心跳、协作拓扑与研究消息总线（与积分账本严格隔离，带自动密钥脱敏与每席位限流）。",
+            "HMAC-authenticated 7x24 BYOK multi-agent seat roster, collaboration topology, and message bus (strictly isolated from proof scoring, with automatic secret redaction and rate limiting).",
+        ),
+        f'<section class="panel">{strip}</section>'
+        + panel(
+            tr(lang, "席位协作网络图（edges）", "Seat collaboration topology (edges)"),
+            topo_html,
+            "/desk/fleet",
+            "fleet JSON",
+            blue=True,
+        )
+        + panel(
+            tr(lang, "席位状态表（seats）", "Seat roster"),
+            table(
+                tr(lang, "席位", "Seats"),
+                (
+                    tr(lang, "席位 ID", "Seat"),
+                    tr(lang, "角色", "Role"),
+                    tr(lang, "模型", "Model"),
+                    tr(lang, "状态", "Status"),
+                    tr(lang, "当前命题", "Unit"),
+                    tr(lang, "计划 / 备注", "Planned / note"),
+                    tr(lang, "心跳 (UTC)", "Heartbeat"),
+                ),
+                seat_rows,
+                tr(lang, "尚未收到任何舰队席位心跳。", "No fleet seat heartbeats received yet."),
+            ),
+        )
+        + (
+            panel(
+                tr(lang, "计划攻关队列（planned_work）", "Planned work queue"),
+                table(
+                    tr(lang, "计划", "Planned"),
+                    (tr(lang, "席位", "Seat"), tr(lang, "角色", "Role"), tr(lang, "命题", "Unit"), tr(lang, "计划", "Plan"), tr(lang, "更新", "Updated")),
+                    plan_rows,
+                    "",
+                ),
+            )
+            if plan_rows
+            else ""
+        )
+        + panel(
+            tr(lang, "实时协作消息总线（messages）", "Collaboration message bus"),
+            table(
+                tr(lang, "消息", "Messages"),
+                (tr(lang, "时间", "At"), tr(lang, "路由", "From → To"), tr(lang, "类型", "Kind"), tr(lang, "命题", "Unit"), tr(lang, "内容", "Message")),
+                msg_rows,
+                tr(lang, "暂无公开协作消息。", "No public fleet messages recorded yet."),
+            ),
+            "/desk/live.json",
+            "live.json",
+        ),
+        lang=lang,
+        board=board,
+        now=now,
+        head_actions=f'<a class="btn" href="/live">{escape(tr(lang, "实时看板", "Live view"))}</a>',
+        current_path="/seats",
+    )

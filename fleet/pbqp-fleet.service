@@ -1,0 +1,19 @@
+[Unit]
+Description=PEqualBQP 7x24 BYOK Multi-Agent Proof Fleet Runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/pequalbqp/proofs
+EnvironmentFile=/srv/pequalbqp/secrets/fleet.env
+ExecStart=/usr/bin/python3 -m fleet.runner --config /srv/pequalbqp/fleet.json --state-dir /var/lib/pequalbqp-fleet
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pequalbqp-fleet
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+services:
+  pbqp-fleet:
+    image: python:3.12-slim
+    restart: unless-stopped
+    read_only: true
+    working_dir: /app
+    command: ["python3", "-m", "fleet.runner", "--config", "/config/fleet.json", "--state-dir", "/state"]
+    env_file:
+      - .fleet.env
+    volumes:
+      - ../:/app:ro
+      - ./fleet.local.json:/config/fleet.json:ro
+      - fleet-state:/state
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  fleet-state:
