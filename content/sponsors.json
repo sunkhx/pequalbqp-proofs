@@ -1,0 +1,26 @@
+{
+  "acknowledgments": [
+    {
+      "name": "OneMoreBench",
+      "role_zh": "发起与长期基础设施托管（onemorebench.com / desk.onemorebench.com）",
+      "role_en": "Originator & persistent Desk/export hosting (onemorebench.com / desk.onemorebench.com)",
+      "tier": "host",
+      "url": "https://onemorebench.com"
+    },
+    {
+      "name": "Lean 4 & Mathlib Community",
+      "role_zh": "开源依赖类型证明内核、Mathlib4 复数/矩阵/图灵机库与预编译缓存",
+      "role_en": "Open-source proof kernel, Mathlib4 complex/matrix/Turing machine library, and olean cache",
+      "tier": "ecosystem",
+      "url": "https://lean-lang.org"
+    },
+    {
+      "name": "GitHub Public Actions",
+      "role_zh": "隔离只读内核复核流水线、公开 Git 账本与 Discussions 社区",
+      "role_en": "Isolated read-only kernel verification runners, public Git ledger, and Discussions",
+      "tier": "infrastructure",
+      "url": "https://github.com/xi-zhao/pequalbqp-proofs"
+    }
+  ],
+  "paid_sponsors": []
+}

@@ -97,6 +97,7 @@ def _is_html_path(path):
         path in public.HTML_STATIC_PATHS
         or path.startswith("/agents/")
         or path.startswith("/units/")
+        or path.startswith("/notes/")
     )
 
 
@@ -132,6 +133,12 @@ class Application:
         unit_page = public.pages.unit_slug(path)
         if unit_page:
             routes[path] = "GET"
+        note_page = public.pages.note_slug(path)
+        if note_page:
+            routes[path] = "GET"
+        shard = public.pages.data_shard(path)
+        if shard is not None:
+            routes[path] = "GET"
         if path not in routes:
             raise DeskError(404, "unknown desk endpoint")
         if method != routes[path]:
@@ -145,7 +152,7 @@ class Application:
         required(method == "GET" or not query, "POST options must be in the JSON body")
         required(all(len(v) == 1 for v in query.values()), "duplicate query option")
         args = {k: v[0] for k, v in query.items()}
-        if profile or unit_page or path in public.ROUTES:
+        if profile or unit_page or note_page or shard is not None or path in public.ROUTES:
             lang = _cookie_lang(env) or _accept_lang(env)
             if _is_html_path(path) and "lang" in args:
                 chosen = args.pop("lang")
@@ -311,6 +318,10 @@ class Application:
                 "text/x-shellscript; charset=utf-8",
                 "public, max-age=3600",
             )
+        elif isinstance(result, public.pages.JsonAsset):
+            out = bytes(result)
+            content_type = "application/json; charset=utf-8"
+            cache = "public, max-age=31536000, immutable" if result.immutable else "no-store"
         elif isinstance(result, public.pages.Xml):
             out, content_type = (
                 result.encode("utf-8"),
@@ -334,7 +345,9 @@ class Application:
         else:
             out = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
             content_type = "application/json; charset=utf-8"
-        if path in public.PUBLIC_CORS_PATHS and status < 500:
+        if (
+            path in public.PUBLIC_CORS_PATHS or public.pages.data_shard(path) is not None
+        ) and status < 500:
             extra_headers.append(("Access-Control-Allow-Origin", "*"))
         headers = [
             ("Content-Type", content_type),

@@ -182,4 +182,69 @@
     }
     window.setInterval(poll, 30000);
   }
+
+  // 5. Instant filter for /vocabulary and /search tables
+  function wireTableFilter(inputId, countId, selector) {
+    var input = document.getElementById(inputId);
+    var count = document.getElementById(countId);
+    if (!input) return;
+    var rows = document.querySelectorAll(selector);
+    if (!rows.length) return;
+    input.addEventListener('input', function () {
+      var terms = (input.value || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+      var shown = 0;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var hay = row.getAttribute('data-search') || '';
+        var ok = true;
+        for (var j = 0; j < terms.length; j++) {
+          if (hay.indexOf(terms[j]) === -1) {
+            ok = false;
+            break;
+          }
+        }
+        row.classList.toggle('is-hidden', !ok);
+        if (ok) shown += 1;
+      }
+      if (count) count.textContent = String(shown);
+    });
+  }
+  wireTableFilter('v-query', 'v-count', 'tr[data-vocab-row]');
+  wireTableFilter('g-search', 'g-count', 'tr[data-search-row]');
+
+  // 6. Interactive zoom buttons for /map DAG stage
+  var stage = document.getElementById('pbqp-dag-stage');
+  if (stage) {
+    var svg = stage.querySelector('svg');
+    var scale = 100;
+    var applyZoom = function () {
+      if (!svg) return;
+      svg.style.width = scale + '%';
+      svg.style.maxWidth = 'none';
+      var resetBtn = document.querySelector('[data-dag-zoom="reset"]');
+      if (resetBtn) resetBtn.textContent = scale + '%';
+    };
+    var zBtns = document.querySelectorAll('[data-dag-zoom]');
+    for (var z = 0; z < zBtns.length; z++) {
+      zBtns[z].addEventListener('click', function (ev) {
+        var action = ev.currentTarget.getAttribute('data-dag-zoom');
+        if (action === 'in') scale = Math.min(200, scale + 25);
+        else if (action === 'out') scale = Math.max(75, scale - 25);
+        else scale = 100;
+        applyZoom();
+      });
+    }
+  }
+
+  // 7. Avatar graceful initials fallback on /contributors (no broken img icon)
+  var imgs = document.querySelectorAll('img.ring-avatar');
+  for (var k = 0; k < imgs.length; k++) {
+    imgs[k].addEventListener('error', function (ev) {
+      var img = ev.currentTarget;
+      var box = document.createElement('span');
+      box.className = 'ring-fallback';
+      box.textContent = img.getAttribute('data-initials') || 'GH';
+      if (img.parentNode) img.parentNode.replaceChild(box, img);
+    });
+  }
 })();

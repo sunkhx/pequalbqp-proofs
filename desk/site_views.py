@@ -666,11 +666,12 @@ def unit_page(board, unit, all_units, stmt_sha256, head, now, *, surplus=(), lan
         va_html = ""
         if unit.get("verified_answer"):
             va = unit["verified_answer"]
+            va_pr = va["pr"]
             va_html = (
                 '<div class="panel-body" style="border-bottom:1px solid var(--rule);background:var(--pass-soft)">'
                 f'<strong class="font-mono-data" style="color:var(--pass)">'
                 f'{escape(tr(lang, "已核验答案：", "Verified claim: "))}{escape(str(va.get("claim", va)))}</strong>'
-                f' · {link(f"{base_url}/pull/{va["pr"]}", f"PR #{va["pr"]}")}</div>'
+                f' · {link(f"{base_url}/pull/{va_pr}", f"PR #{va_pr}")}</div>'
             )
         evidence_panel = panel(
             tr(lang, "已结算内核凭据", "Settled kernel evidence"),
