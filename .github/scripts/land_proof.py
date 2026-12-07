@@ -422,12 +422,12 @@ def _write_github_output(output_path, plan):
         handle.writelines(lines)
 
 
-def _parse_optional_pr(raw):
+def _parse_optional_uint(raw, *, max_digits, label):
     text = (raw or "").strip()
     if not text:
         return None
-    if not re.fullmatch(r"[1-9][0-9]{0,8}", text):
-        raise ValueError("pr input must be a positive integer")
+    if not re.fullmatch(rf"[1-9][0-9]{{0,{max_digits - 1}}}", text):
+        raise ValueError(f"{label} input must be a positive integer")
     return int(text)
 
 
@@ -447,7 +447,7 @@ def main(argv=None):
 
     if args.cmd == "select":
         desk_enabled = bool((os.environ.get("PBQP_DESK_URL") or "").strip())
-        target_pr = _parse_optional_pr(args.pr)
+        target_pr = _parse_optional_uint(args.pr, max_digits=9, label="pr")
         plan = select_action(gh, repo, desk_enabled=desk_enabled, target_pr=target_pr)
         if args.github_output:
             _write_github_output(args.github_output, plan)
@@ -456,14 +456,14 @@ def main(argv=None):
 
     plan = {
         "action": os.environ.get("PLAN_ACTION", ""),
-        "pr": _parse_optional_pr(os.environ.get("PLAN_PR", "")),
+        "pr": _parse_optional_uint(os.environ.get("PLAN_PR", ""), max_digits=9, label="pr"),
         "head": os.environ.get("PLAN_HEAD", ""),
         "base": os.environ.get("PLAN_BASE", ""),
-        "run_id": _parse_optional_pr(os.environ.get("PLAN_RUN_ID", "")),
+        "run_id": _parse_optional_uint(os.environ.get("PLAN_RUN_ID", ""), max_digits=19, label="run_id"),
         "path": os.environ.get("PLAN_PATH", ""),
     }
     if os.environ.get("PLAN_ATTEMPT", "").strip():
-        plan["attempt"] = _parse_optional_pr(os.environ["PLAN_ATTEMPT"])
+        plan["attempt"] = _parse_optional_uint(os.environ["PLAN_ATTEMPT"], max_digits=3, label="attempt")
     result = apply_action(gh, repo, plan)
     print(json.dumps(result, sort_keys=True))
     return 0

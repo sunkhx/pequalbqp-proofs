@@ -243,6 +243,37 @@ class LandProofTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 land_proof.validate_plan(bad)
 
+    def test_main_apply_accepts_64bit_github_run_id(self):
+        big_run = 47774912502
+        gh = FakeGitHub()
+        gh.statuses[0]["target_url"] = f"https://github.com/{REPO}/actions/runs/{big_run}"
+        env = {
+            "GITHUB_REPOSITORY": REPO,
+            "GH_TOKEN": "ghs_abcdefghijklmnopqrstuvwxyz0123456789",
+            "PLAN_ACTION": "merge",
+            "PLAN_PR": "7",
+            "PLAN_HEAD": HEAD,
+            "PLAN_BASE": BASE,
+            "PLAN_RUN_ID": str(big_run),
+            "PLAN_PATH": PROOF,
+        }
+        orig_make_client = land_proof.make_client
+        orig_env = dict(land_proof.os.environ)
+        try:
+            land_proof.make_client = lambda _token: gh
+            land_proof.os.environ.update(env)
+            self.assertEqual(land_proof.main(["apply"]), 0)
+        finally:
+            land_proof.make_client = orig_make_client
+            land_proof.os.environ.clear()
+            land_proof.os.environ.update(orig_env)
+        self.assertEqual(
+            gh.calls[-1],
+            ("PUT", f"repos/{REPO}/pulls/7/merge", {"sha": HEAD, "merge_method": "merge"}),
+        )
+        with self.assertRaisesRegex(ValueError, "run_id"):
+            land_proof._parse_optional_uint("1" * 20, max_digits=19, label="run_id")
+
     def test_workflow_security_invariants(self):
         wf = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("permissions: {}", wf)
