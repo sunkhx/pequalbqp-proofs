@@ -168,8 +168,21 @@ class Wave2ParityTests(unittest.TestCase):
         with fx.ledger.tx() as c:
             b1 = export_static.build_static_bundle(fx.ledger, c, fx.now + 30)
             b2 = export_static.build_static_bundle(fx.ledger, c, fx.now + 30)
+            b3 = export_static.build_static_bundle(fx.ledger, c, fx.now + 43)
         self.assertEqual(b1["head_bytes"], b2["head_bytes"])
         self.assertEqual(b1["objects"], b2["objects"])
+        # All content-hashed shards stay identical across seconds when ledger state is unchanged
+        self.assertEqual(b1["head"]["files"], b3["head"]["files"])
+        self.assertEqual(b1["objects"], b3["objects"])
+
+        # Reading head.json at t and shards at t+13 serves 200 for every shard
+        _, _, head_raw = self.request("/desk/data/head.json")
+        head_t0 = json.loads(head_raw)
+        fx.now += 13
+        for key, rel in head_t0["files"].items():
+            scode, shdrs, _ = self.request(f"/desk/data/{rel}")
+            self.assertEqual(scode, 200, (key, rel))
+            self.assertIn("immutable", shdrs.get("Cache-Control", ""))
 
         with tempfile.TemporaryDirectory() as tmp:
             r1 = export_static.write_static_bundle(b1, tmp)

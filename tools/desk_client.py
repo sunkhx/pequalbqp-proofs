@@ -533,11 +533,108 @@ def _git(*args):
     return subprocess.check_output(['git', '-C', ROOT, *args])
 
 
+def _github_token():
+    for var in ('GH_TOKEN', 'GITHUB_TOKEN'):
+        val = os.environ.get(var, '').strip()
+        if val:
+            return val
+    return subprocess.check_output(
+        ['gh', 'auth', 'token', '--hostname', 'github.com'],
+        text=True,
+    ).strip()
+
+
+def _parse_next_link(header):
+    if not header:
+        return None
+    for part in header.split(','):
+        m = re.match(r'\s*<([^>]+)>\s*;\s*rel="next"\s*', part)
+        if m:
+            url = m.group(1)
+            if urlsplit(url).scheme == 'https' and urlsplit(url).netloc == 'api.github.com':
+                return url
+    return None
+
+
+def _github_urllib(endpoint, args, body=None):
+    headers = {
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'pbqp-desk-client/1',
+        'Authorization': f'Bearer {_github_token()}',
+    }
+    paginate = False
+    slurp = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == '--paginate':
+            paginate = True
+        elif a == '--slurp':
+            slurp = True
+        elif a in ('-H', '--header') and i + 1 < len(args):
+            i += 1
+            k, _, v = args[i].partition(':')
+            if k.strip():
+                headers[k.strip()] = v.strip()
+        i += 1
+
+    data = None
+    method = 'GET'
+    if body is not None:
+        method = 'POST'
+        data = json.dumps(body).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+
+    opener = build_opener(_NoAuthRedirect())
+    url = endpoint if endpoint.startswith('https://api.github.com/') else f"https://api.github.com/{endpoint.lstrip('/')}"
+    pages = []
+    while url:
+        req = Request(url, data=data, headers=headers, method=method)
+        with opener.open(req, timeout=30) as resp:
+            raw = resp.read().decode('utf-8')
+            parsed = json.loads(raw) if raw else None
+            if not paginate:
+                return parsed
+            pages.append(parsed)
+            url = _parse_next_link(resp.headers.get('Link'))
+            data = None
+            method = 'GET'
+    if slurp:
+        return pages
+    flat = []
+    for p in pages:
+        if isinstance(p, list):
+            flat.extend(p)
+        elif p is not None:
+            flat.append(p)
+    return flat
+
+
+class _NoAuthRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and urlsplit(newurl).netloc != urlsplit(req.full_url).netloc:
+            new_req.remove_header('Authorization')
+        return new_req
+
+
 def _github(endpoint, *args, body=None):
     command = ['gh', 'api', '--hostname', 'github.com', *args, endpoint]
     if body is not None:
         command.extend(['--method', 'POST', '--input', '-'])
-    return json.loads(subprocess.check_output(command, input=json.dumps(body).encode() if body else None))
+    payload = json.dumps(body).encode() if body is not None else None
+    try:
+        proc = subprocess.run(command, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        return _github_urllib(endpoint, args, body=body)
+    if proc.returncode == 0:
+        return json.loads(proc.stdout)
+    err_text = proc.stderr.decode('utf-8', errors='replace')
+    low = err_text.lower()
+    if any(tok in low for tok in ('x509:', 'tls:', 'certificate is not trusted', 'unknown authority')):
+        return _github_urllib(endpoint, args, body=body)
+    sys.stderr.write(err_text)
+    raise subprocess.CalledProcessError(proc.returncode, command, output=proc.stdout, stderr=proc.stderr)
 
 
 def _tracked_head():
