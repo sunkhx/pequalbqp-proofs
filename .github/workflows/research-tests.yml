@@ -32,6 +32,8 @@ jobs:
         run: |
           mkdir -p lean/PEqualBQP/Outside
           tools/pbqp.sh setup
+      - name: Validate every catalog unit statement against PEqualBQP.Defs
+        run: python3 -I tools/validate_catalog.py --lean
       - name: Check quantum claims and compose merged child proofs
         env:
           PBQP_TEST_KERNEL: '1'

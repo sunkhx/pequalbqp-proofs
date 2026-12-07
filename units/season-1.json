@@ -221,18 +221,19 @@
     },
     {
       "id": "L-end-1",
+      "depends_on": ["L-end-7"],
       "program": "end",
       "level": "hard",
       "kind": "prove",
       "imports": ["PEqualBQP.Defs"],
       "reductions": true,
       "statement": "PEqualBQP.UniformLanguages.P ⊆ PEqualBQP.UniformLanguages.BQP",
-      "context": "Classical polynomial-time languages sit inside BQP. UniformNand ⊆ BQP is already proved in PEqualBQP.Defs.UniformLanguages; the remaining work is compiling an arbitrary clocked TM0 decider into a polynomial-size, polynomial-time length-uniform NAND network family (P ⊆ UniformNand). Accepts direct proofs or Lean-verified reductions (--kind cut).",
-      "sketch": "Prove P ⊆ PEqualBQP.UniformLanguages.UniformNand by compiling the finite TM0 transition table, unrolling the bounded tape history, and bounding the description generator runtime, then apply uniformNand_subset_BQP."
+      "context": "Classical polynomial-time languages sit inside BQP. UniformNand ⊆ BQP is already proved in PEqualBQP.Defs.UniformLanguages; proving P ⊆ UniformNand (L-end-7) immediately yields this theorem. Accepts direct proofs or Lean-verified reductions (--kind cut).",
+      "sketch": "Combine L-end-7 (P ⊆ UniformNand) with PEqualBQP.UniformLanguages.uniformNand_subset_BQP via Set.Subset.trans."
     },
     {
       "id": "L-end-2",
-      "depends_on": ["L-end-1"],
+      "depends_on": ["L-end-1", "L-end-8"],
       "program": "end",
       "level": "open",
       "kind": "prove",
@@ -240,18 +241,87 @@
       "reductions": true,
       "statement": "PEqualBQP.UniformLanguages.P = PEqualBQP.UniformLanguages.BQP",
       "context": "Endgame Track A (Equality): prove that deterministic polynomial-time Turing machines (P) decide the exact same binary languages as length-uniform bounded-error polynomial-size quantum circuits (BQP). Accepts direct proofs or Lean-verified reductions (--kind cut) into 2–4 subgoals.",
-      "sketch": "Combine P ⊆ BQP (L-end-1) with a proof of BQP ⊆ P, or decompose BQP ⊆ P into explicit Lean-verified subgoals via --kind cut."
+      "sketch": "Combine P ⊆ BQP (L-end-1) with BQP ⊆ P (L-end-8), or decompose into explicit Lean-verified subgoals via --kind cut."
     },
     {
       "id": "L-end-3",
+      "depends_on": ["L-end-8"],
       "program": "end",
       "level": "open",
       "kind": "prove",
       "imports": ["PEqualBQP.Defs"],
       "reductions": true,
       "statement": "PEqualBQP.UniformLanguages.P ≠ PEqualBQP.UniformLanguages.BQP",
-      "context": "Endgame Track B (Separation): prove that P and BQP are distinct classes of binary decision languages under the frozen uniform TM0 and quantum circuit definitions. Accepts direct proofs or Lean-verified reductions (--kind cut) into 2–4 subgoals.",
-      "sketch": "Exhibit a binary decision language in BQP and prove no deterministic polynomial-time TM0 decider decides it, or decompose the separation into explicit Lean-verified subgoals via --kind cut."
+      "context": "Endgame Track B (Separation): prove that P and BQP are distinct classes of binary decision languages under the frozen uniform TM0 and quantum circuit definitions. Refuting L-end-8 (¬ (BQP ⊆ P)) directly yields this theorem. Accepts direct proofs or Lean-verified reductions (--kind cut).",
+      "sketch": "Exhibit a binary decision language in BQP and prove no deterministic polynomial-time TM0 decider decides it, or decompose the separation via --kind cut."
+    },
+    {
+      "id": "L-end-4",
+      "program": "end",
+      "level": "solid",
+      "kind": "prove",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "statement": "∀ L : PEqualBQP.UniformLanguages.DecisionLanguage, L ∈ PEqualBQP.UniformLanguages.P → Lᶜ ∈ PEqualBQP.UniformLanguages.P",
+      "context": "Basic structural library lemma for the endgame DAG: P is closed under complement on binary words. Builds reusable TM0 post-processing combinators needed for compiler and separation proofs.",
+      "sketch": "Given a clocked TM0 decider M outputting [f x], construct a TM0 machine M' that runs M and flips the halted output bit at the head before halting."
+    },
+    {
+      "id": "L-end-5",
+      "program": "end",
+      "level": "solid",
+      "kind": "prove",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "statement": "∀ L : PEqualBQP.UniformLanguages.DecisionLanguage, L ∈ PEqualBQP.UniformLanguages.BQP → Lᶜ ∈ PEqualBQP.UniformLanguages.BQP",
+      "context": "Basic structural library lemma for the endgame DAG: BQP is closed under complement. Builds reusable uniform QGate circuit composition and acceptance-probability combinators.",
+      "sketch": "Append a single fresh ancilla wire initialized to 0 and one reversible NAND gate reading the original output wire twice (computing NOT), then show the generator remains polynomial-time and acceptance becomes 1 - acceptance F x."
+    },
+    {
+      "id": "L-end-6",
+      "program": "end",
+      "level": "solid",
+      "kind": "prove",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "statement": "∀ L : PEqualBQP.UniformLanguages.DecisionLanguage, L ∈ PEqualBQP.UniformLanguages.UniformNand → Lᶜ ∈ PEqualBQP.UniformLanguages.UniformNand",
+      "context": "Structural library lemma for the classical circuit bridge: UniformNand is closed under complement while preserving freshness (single-assignment work wires) and unary-input generator uniformity.",
+      "sketch": "Add one ancilla wire and append a single Nand gate with both inputs equal to the old output wire and destination equal to the new ancilla wire, preserving Fresh and PolySize."
+    },
+    {
+      "id": "L-end-7",
+      "depends_on": ["L-end-6"],
+      "program": "end",
+      "level": "hard",
+      "kind": "prove",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "statement": "PEqualBQP.UniformLanguages.P ⊆ PEqualBQP.UniformLanguages.UniformNand",
+      "context": "Classical compiler bottleneck unlocking L-end-1 (P ⊆ BQP): compile any polynomial-time clocked TM0 decider into a polynomial-size, fresh-target, polynomial-time length-uniform NAND network family. Open to --kind cut reductions into transition-table compilation, tape unrolling, and generator timing.",
+      "sketch": "Compile the finite TM0 transition table into constant-size NAND gadgets, unroll T(n) time steps over the bounded active tape window, and prove a TM0 generator outputs the serialized Program Nand n in poly(n) time from 1^n."
+    },
+    {
+      "id": "L-end-8",
+      "program": "end",
+      "level": "open",
+      "kind": "prove",
+      "refutation": true,
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "statement": "PEqualBQP.UniformLanguages.BQP ⊆ PEqualBQP.UniformLanguages.P",
+      "context": "Central twin-track endgame conjecture (prove or refute): prove BQP ⊆ P to drive Equality (L-end-2), or submit a refutation (--refute) proving ¬ (BQP ⊆ P) to drive Separation (L-end-3). Also open to Lean-verified reductions (--kind cut) into 2–4 subgoals.",
+      "sketch": "Track A: construct a deterministic polynomial-time classical simulator for uniform bounded-error QGate families. Track B (--refute): prove a concrete BQP language has no polynomial-time TM0 decider."
+    },
+    {
+      "id": "L-end-9",
+      "program": "end",
+      "level": "hard",
+      "kind": "prove",
+      "imports": ["PEqualBQP.Defs"],
+      "reductions": true,
+      "statement": "PEqualBQP.UniformLanguages.UniformNand ⊆ PEqualBQP.UniformLanguages.P",
+      "context": "Reverse direction of the classical circuit bridge (together with L-end-7 proves P = UniformNand): given a length-uniform polynomial-size fresh NAND circuit family, evaluate it on input x in deterministic polynomial time on TM0.",
+      "sketch": "Run the length-uniform generator on 1^{|x|} to obtain the serialized NAND program, then simulate each gate sequentially on a deterministic TM0 tape in polynomial time."
     }
   ]
 }
