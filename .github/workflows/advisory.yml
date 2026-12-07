@@ -1,0 +1,59 @@
+# Fast non-authoritative advisory guard for pull requests (outside path, reduction numbering,
+# forbidden tokens, Lease line syntax, and value-surplus warnings). Never sets the required kernel status.
+name: Advisory proof guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - 'lean/PEqualBQP/Outside/**'
+
+permissions: {}
+
+jobs:
+  outside-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout base trusted guard scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Inspect PR diff with outside_guard.py (never executes contributor code)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git ls-files lean/PEqualBQP/Outside > "$RUNNER_TEMP/existing.txt"
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUM}" --jq '.body // ""' > "$RUNNER_TEMP/body.txt"
+          mapfile -t FILES < <(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUM}/files?per_page=100" --jq '.[].filename')
+          ARGS=(--catalog units/season-1.json --existing-list "$RUNNER_TEMP/existing.txt" --body-file "$RUNNER_TEMP/body.txt")
+          for f in "${FILES[@]}"; do
+            ARGS+=(--file "$f")
+          done
+          if [ "${#FILES[@]}" -eq 1 ]; then
+            git fetch -q --no-tags origin "pull/${PR_NUM}/head"
+            if git cat-file -e "FETCH_HEAD:${FILES[0]}" 2>/dev/null; then
+              git show "FETCH_HEAD:${FILES[0]}" > "$RUNNER_TEMP/candidate.lean"
+              ARGS+=(--source "$RUNNER_TEMP/candidate.lean")
+            fi
+          fi
+          set +e
+          OUT="$(python3 -I .github/scripts/outside_guard.py "${ARGS[@]}")"
+          RC=$?
+          set -e
+          echo "$OUT"
+          {
+            echo "### Advisory Proof Guard (non-authoritative)"
+            echo '```json'
+            echo "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$RC"

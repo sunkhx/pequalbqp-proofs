@@ -7,10 +7,12 @@ on:
       - 'tools/desk_client.py'
       - 'tools/pbqp.sh'
       - '.github/scripts/**'
-      - '.github/workflows/authoritative.yml'
-      - '.github/workflows/compose.yml'
-      - '.github/workflows/desk-tests.yml'
-      - '.github/workflows/land-proof.yml'
+      - '.github/workflows/*.yml'
+      - 'content/**'
+      - 'notes/**'
+      - 'methods/**'
+      - 'reemit/**'
+      - 'tests/**'
 permissions:
   contents: read
 jobs:
@@ -21,10 +23,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Exercise the desk and proof intake without network services or secrets
+      - name: Exercise the desk, proof intake, and Phase 2 CI scripts without network services or secrets
         run: |
           bash -n tools/pbqp.sh
+          sh -n tools/install-pbqp.sh
+          bash -n deploy/update-desk.sh
           bash -n .github/scripts/hosted-kernel.sh
+          bash -n .github/scripts/memory-watch.sh
+          bash -n .github/scripts/locked-ns.sh
+          bash -n .github/scripts/lake-locked.sh
+          node --check desk/pages.js
           python3 -B -m unittest discover -s desk -v
           python3 -B -m unittest discover -s .github/scripts -v
-          node --test .github/scripts/test-land-app-token.mjs
+          node --test .github/scripts/test-land-app-token.mjs .github/scripts/test-land-by-push.mjs
+          for t in tests/*.test.sh; do bash "$t"; done

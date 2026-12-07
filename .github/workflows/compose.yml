@@ -12,6 +12,7 @@ jobs:
   plans:
     if: vars.PBQP_DESK_URL != '' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       keys: ${{ steps.ready.outputs.keys }}
     steps:
