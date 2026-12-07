@@ -1,0 +1,3 @@
+{"bytes": 8738, "kind": "proof", "last_commit": "312c847ca65ef0f85e704cbe4116bfda2293930a", "path": "lean/PEqualBQP/Outside/L_fnd_1.lean", "sha256": "16b4493cd6b12af2c9ae4a062d8c2a9b6c999aee8fcb6fefe67175455cb83f08", "unit_id": "L-fnd-1"}
+{"bytes": 8998, "kind": "proof", "last_commit": "da5484b71241cbb13321dc12ad41c28ab20c4de5", "path": "lean/PEqualBQP/Outside/L_fnd_2.lean", "sha256": "ef0ff0d3ed10c00a2232c012919870d14fb21692e656bbc3f6bb48122b8685f9", "unit_id": "L-fnd-2"}
+{"bytes": 12073, "kind": "proof", "last_commit": "e82a801f03a46a29a570849dd616a596fc566714", "path": "lean/PEqualBQP/Outside/L_fnd_3.lean", "sha256": "b0b61c0173b7b75a5fc6e619705ca0102a2756c06e20938fce47bf1b542a2a08", "unit_id": "L-fnd-3"}

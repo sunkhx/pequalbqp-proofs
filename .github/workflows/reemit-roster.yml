@@ -1,0 +1,37 @@
+# Builds and validates the deterministic JSONL roster of landed Outside/ proof files.
+name: Reemit roster check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'reemit/**'
+      - '.github/scripts/reemit_receipts.py'
+
+permissions: {}
+
+jobs:
+  roster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate checked-in rosters and print live landed roster
+        run: |
+          set -euo pipefail
+          for f in reemit/roster.jsonl reemit/pilot-roster.jsonl; do
+            [ -f "$f" ] && python3 -I .github/scripts/reemit_receipts.py validate "$f"
+          done
+          python3 -I .github/scripts/reemit_receipts.py build --root . --out "$RUNNER_TEMP/live-roster.jsonl"
+          {
+            echo "### Live Landed Proof Roster"
+            echo '```jsonl'
+            cat "$RUNNER_TEMP/live-roster.jsonl"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
