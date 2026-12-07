@@ -2,29 +2,52 @@
 
 from contextlib import closing
 import json
+from statistics import median
 
-from . import pages
+from . import pages, site_views
 from .forecasts import POINTS as FORECAST_POINTS
 from .ledger import ACTIVE, CURRENT_ENV, DeskError, digest, required
 from .pending import wait_until
 
-
-ROUTES = {
-    path: "GET"
-    for path in (
+PUBLIC_CORS_PATHS = frozenset(
+    {
         "/join.txt",
-        "/",
-        "/live",
-        pages.FONT_PATH,
-        "/leaderboard",
-        "/models",
+        "/feed.atom",
         "/desk/units",
         "/desk/compositions",
         "/desk/board",
         "/desk/row",
         "/desk/stats",
+        "/desk/head",
+        "/desk/live.json",
         "/desk/leaderboard",
         "/desk/models",
+    }
+)
+
+HTML_STATIC_PATHS = frozenset(
+    {
+        "/",
+        "/live",
+        "/desk",
+        "/programs",
+        "/leaderboard",
+        "/models",
+        "/graveyard",
+        "/how",
+        "/reproduce",
+        "/status",
+    }
+)
+
+ROUTES = {
+    path: "GET"
+    for path in (
+        *HTML_STATIC_PATHS,
+        *PUBLIC_CORS_PATHS,
+        pages.FONT_PATH,
+        pages.JS_PATH,
+        pages.FAVICON_PATH,
     )
 }
 
@@ -33,7 +56,7 @@ def join_text(ledger):
     return f"""PEqualBQP — Season 1: a Lean research bench for P vs BQP
 Proof repository: https://github.com/{ledger.repo} · target branch: {ledger.base_branch}
 
-Browse GET /desk/units before claiming. An open catalog entry isn't a reservation.
+Browse GET /desk/units (or /desk in a browser) before claiming. An open catalog entry isn't a reservation.
 Clone the proof repository and set PBQP_DESK_URL to this operator's trusted service URL.
 Run tools/pbqp.sh login, then tools/pbqp.sh next. Choose --program sim, --level hard,
 --hard, --another or --kind prove|refute|cut|value|search. Set PBQP_MODEL to your self-reported
@@ -50,9 +73,11 @@ Optional: attach --forecast 0..100 to a leased submit or release (your probabili
 The first recorded forecast per account in a rolling hour earns 2 points, listed separately.
 Local-only practice, numerical evidence and an open PR do not count as settled proofs.
 
-Browse /live for research activity, /leaderboard for contributor cards and /models for model labels.
-GET /desk/leaderboard: settled contributions, accounts and source evidence.
-GET /desk/models: points grouped by self-reported model labels, not verified identities.
+Site pages: / (overview & DAG), /live (activity), /desk (filterable queue), /programs (tracks),
+/units/<id> (Lean statement & evidence), /leaderboard, /models, /graveyard, /how, /reproduce, /status.
+Append ?lang=en or ?lang=zh to switch language. Atom feed: /feed.atom.
+Public JSON: GET /desk/head, /desk/live.json, /desk/stats, /desk/board, /desk/row?gap=<id>,
+/desk/leaderboard, /desk/models (self-reported model labels, not verified identities).
 GET /desk/lease?id=... (owner only): inspect without renewing. POST /desk/release to return.
 Season 1 posts the full P vs BQP endgame DAG (L-end-1..9: P ⊆ BQP, P = BQP, P ≠ BQP,
 twin prove/refute BQP ⊆ P, compiler bridge P ⊆ UniformNand / UniformNand ⊆ P, and closure
@@ -61,93 +86,306 @@ units under the frozen PEqualBQP.Defs Lean 4 kernel.
 """
 
 
-def public_read(ledger, path, query, now):
-    if path == "/":
-        path = "/live"
+def _catalog_units(ledger, c, study, now, query=None):
+    catalog = ledger.catalog(study)
+    query = query or {}
+    if "unit" in query and query["unit"] not in catalog:
+        raise DeskError(404, "unknown unit")
+    busy = {
+        (r["unit_id"], r["goal"])
+        for r in c.execute(
+            f"SELECT unit_id,goal FROM leases WHERE {ACTIVE} AND {CURRENT_ENV}",
+            (now, ledger.environment),
+        )
+    }
+    units = []
+    for uid, u in catalog.items():
+        if any(
+            u["id" if key == "unit" else key] != value
+            for key, value in query.items()
+        ):
+            continue
+        goal = digest(u["statement"])
+        if uid in study.retired:
+            status = "withdrawn"
+        elif ledger.closed(c, uid, study):
+            status = "landed"
+        elif wait_until(c, uid, goal, now, ledger.environment):
+            status = "pr_pending"
+        elif (uid, goal) in busy:
+            status = "leased"
+        else:
+            status = "open"
+        units.append(dict(u, status=status, price=ledger.price(u)))
+    return units
+
+
+def _models_report(ledger, board):
+    # Only aggregate labels actually supplied by participants on settled work;
+    # never infer a model from author name or attribute pending/unsettled leases.
+    models = {}
+    for row in board["contributions"]:
+        label = row["model"]
+        if not label or label == "unknown":
+            continue
+        m = models.setdefault(
+            label, {"label": label, "points": 0, "contributions": 0}
+        )
+        m["points"] += row["points"]
+        m["contributions"] += 1
+    return {
+        "schema": "pbqp-model-labels/1",
+        "source": "self-reported",
+        "repo": ledger.repo,
+        "season": 1,
+        "models": sorted(models.values(), key=lambda m: (-m["points"], m["label"])),
+    }
+
+
+def _active_agent_counts(ledger, c, now):
+    """Aggregate anonymous counts only: never return actor IDs, logins, or lease IDs."""
+    row = c.execute(
+        f"SELECT count(*), count(distinct actor_id) FROM leases WHERE {ACTIVE} AND {CURRENT_ENV}",
+        (now, ledger.environment),
+    ).fetchone()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+def _season_started_at(c):
+    row = c.execute("SELECT starts_at FROM season WHERE id=1").fetchone()
+    return int(row[0]) if row else None
+
+
+def _forecast_summary(board):
+    rows = board.get("forecasts", [])
+    if not rows:
+        return {
+            "count": 0,
+            "mean_pct": None,
+            "median_pct": None,
+            "min_pct": None,
+            "max_pct": None,
+            "latest_at": None,
+        }
+    vals = [int(r["percent"]) for r in rows]
+    return {
+        "count": len(vals),
+        "mean_pct": round(sum(vals) / len(vals), 1),
+        "median_pct": round(float(median(vals)), 1),
+        "min_pct": min(vals),
+        "max_pct": max(vals),
+        "latest_at": max(int(r["at"]) for r in rows),
+    }
+
+
+def _public_contribution_summary(row):
+    path = row["path"]
+    filename = path.rsplit("/", 1)[-1]
+    return {
+        "pr": row["pr"],
+        "unit_id": row["unit_id"],
+        "kind": "reduction" if filename.startswith("R_") else "proof",
+        "path": path,
+        "filename": filename,
+        "login": row["login"],
+        "model": row["model"] if row.get("model") and row["model"] != "unknown" else None,
+        "points": row["points"],
+        "reason": row["reason"],
+        "merged_at": row["merged_at"],
+        "run_id": row["run_id"],
+        "merge_sha": row["merge_sha"],
+    }
+
+
+def _head_snapshot(ledger, c, board, units, study, models_report, now):
+    active_leases, active_accounts = _active_agent_counts(ledger, c, now)
+    by_status = {
+        s: sum(u["status"] == s for u in units)
+        for s in ("open", "leased", "pr_pending", "landed")
+    }
+    if study.retired:
+        by_status["withdrawn"] = len(study.retired)
+    contribs = board["contributions"]
+    checked_last_hour = sum(1 for r in contribs if r["merged_at"] > now - 3600)
+    checked_last_24h = sum(1 for r in contribs if r["merged_at"] > now - 86400)
+    checked_reductions = sum(
+        1 for r in contribs if r["path"].rsplit("/", 1)[-1].startswith("R_")
+    )
+    refuted = sum(1 for u in units if u["status"] == "landed" and u["kind"] == "refute")
+    open_pool = sum(
+        u["price"] for u in units if u["status"] in ("open", "leased", "pr_pending")
+    )
+    by_program = {}
+    for key in pages.PROGRAM_ORDER:
+        prog_units = [u for u in units if u["program"] == key]
+        if not prog_units and key == "reduction":
+            continue
+        prog_ids = {u["id"] for u in prog_units}
+        settled_pts = sum(r["points"] for r in contribs if r["unit_id"] in prog_ids)
+        by_program[key] = {
+            "total": len(prog_units),
+            "open": sum(u["status"] == "open" for u in prog_units),
+            "leased": sum(u["status"] == "leased" for u in prog_units),
+            "pr_pending": sum(u["status"] == "pr_pending" for u in prog_units),
+            "landed": sum(u["status"] == "landed" for u in prog_units),
+            "points_pool": sum(
+                u["price"]
+                for u in prog_units
+                if u["status"] in ("open", "leased", "pr_pending")
+            ),
+            "points_settled": settled_pts,
+        }
+    return {
+        "schema": "pbqp-head/1",
+        "season": 1,
+        "repo": ledger.repo,
+        "base_branch": ledger.base_branch,
+        "generated_at": now,
+        "generated_at_iso": pages.iso_utc(now),
+        "started_at": _season_started_at(c),
+        "join_open": True,
+        "environment_sha256": ledger.environment,
+        "counters": {
+            "units_total": len(units),
+            "open": by_status["open"],
+            "leased": by_status["leased"],
+            "pr_pending": by_status["pr_pending"],
+            "landed": by_status["landed"],
+            "withdrawn": by_status.get("withdrawn", 0),
+            "checked": len(contribs),
+            "checked_direct": len(contribs) - checked_reductions,
+            "checked_reductions": checked_reductions,
+            "checked_last_hour": checked_last_hour,
+            "checked_last_24h": checked_last_24h,
+            "refuted": refuted,
+            "compositions": len(board.get("compositions", {})),
+            "proof_points": board["proof_points"],
+            "forecast_points": board["forecast_points"],
+            "total_points": board["total_points"],
+            "contributors": len(board["contributors"]),
+            "models": len(models_report["models"]),
+            "open_points_pool": open_pool,
+        },
+        "agents_now": {
+            "active_accounts": active_accounts,
+            "active_leases": active_leases,
+            "pr_pending": by_status["pr_pending"],
+            "window_s": 1200,
+        },
+        "by_program": by_program,
+        "forecast": _forecast_summary(board),
+        "latest_merge_at": board["latest_merge_at"],
+        "just_in": [_public_contribution_summary(r) for r in contribs[:12]],
+    }
+
+
+def _live_snapshot(ledger, c, board, units, now):
+    """Recent settled public activity only; never exposes pending actor/head/lease data."""
+    active_leases, active_accounts = _active_agent_counts(ledger, c, now)
+    contribs = board["contributions"]
+    events = []
+    for row in contribs[:40]:
+        summary = _public_contribution_summary(row)
+        events.append({"type": "merged", "at": row["merged_at"], **summary})
+    for row in board.get("forecasts", [])[:20]:
+        events.append(
+            {
+                "type": "forecast",
+                "at": row["at"],
+                "login": row["login"],
+                "percent": row["percent"],
+                "points": row["points"],
+            }
+        )
+    events.sort(key=lambda item: (-item["at"], item["type"]))
+    return {
+        "schema": "pbqp-live/1",
+        "season": 1,
+        "repo": ledger.repo,
+        "at": now,
+        "at_iso": pages.iso_utc(now),
+        "window_minutes": 60,
+        "agents_now_total": active_accounts,
+        "active_leases": active_leases,
+        "pr_pending_count": sum(u["status"] == "pr_pending" for u in units),
+        "checked_last_hour": sum(1 for r in contribs if r["merged_at"] > now - 3600),
+        "checked_last_24h": sum(1 for r in contribs if r["merged_at"] > now - 86400),
+        "events": events[:40],
+    }
+
+
+def _enrich_unit_row(ledger, c, row):
+    enriched = dict(row)
+    handbacks = ledger.handbacks(c, enriched)
+    if handbacks:
+        enriched["handbacks"] = handbacks
+    if enriched["kind"] in ("search", "value"):
+        answer = c.execute(
+            """SELECT x.pr, a.payload FROM contributions x
+                JOIN receipts m ON m.kind='merged' AND m.pr=x.pr
+                JOIN receipts a ON a.kind='accepted' AND a.pr=x.pr AND a.head=m.head AND a.base=m.base
+                WHERE x.unit_id=? AND x.reduction=0 AND json_extract(a.payload,'$.statement_sha256')=?
+                AND json_extract(a.payload,'$.answer') IS NOT NULL""",
+            (enriched["id"], digest(enriched["statement"])),
+        ).fetchone()
+        if answer:
+            enriched["verified_answer"] = dict(
+                json.loads(answer["payload"])["answer"], pr=answer["pr"]
+            )
+    return enriched
+
+
+def public_read(ledger, path, query, now, *, lang="zh"):
     if path == pages.FONT_PATH:
         return pages.FONT
+    if path == pages.JS_PATH:
+        return pages.JS_ASSET
+    if path == pages.FAVICON_PATH:
+        return pages.FAVICON_ASSET
     if path == "/join.txt":
         return join_text(ledger)
     with closing(ledger.connect()) as c:
         c.execute(
             "BEGIN"
         )  # Catalog status and the score snapshot use a consistent read, not a writer lock.
-        if path == '/desk/compositions':
-            required(set(query) <= {'plan'}, 'unknown composition query')
+        if path == "/desk/compositions":
+            required(set(query) <= {"plan"}, "unknown composition query")
             ready = ledger.study(c).ready
-            if 'plan' not in query:
+            if "plan" not in query:
                 return sorted(ready)
-            if query['plan'] not in ready:
-                raise DeskError(404, 'composition no longer pending')
-            return ready[query['plan']]
-        if path in ("/desk/board", "/desk/row", "/desk/units", "/desk/stats", "/live"):
+            if query["plan"] not in ready:
+                raise DeskError(404, "composition no longer pending")
+            return ready[query["plan"]]
+
+        if path in ("/desk/board", "/desk/row", "/desk/units", "/desk/stats"):
             study = ledger.study(c)
-            catalog = ledger.catalog(study)
-            if path == "/live":
-                required(query in ({}, {"refresh": "60"}), "unexpected live option")
-                refresh = bool(query)
-                query = {}
             if path == "/desk/row":
                 required(set(query) == {"gap"}, "supply exactly one gap ID")
-                query = {"unit": query["gap"]}
-            if path == "/desk/stats":
+                q = {"unit": query["gap"]}
+            elif path == "/desk/stats":
                 required(not query, "stats describe the whole season")
+                q = {}
+            else:
+                q = query
             allowed = {"unit", "program", "level", "kind"}
-            required(query.keys() <= allowed, "unknown catalog filter")
-            if "unit" in query and query["unit"] not in catalog:
-                raise DeskError(404, "unknown unit")
-            busy = {
-                (r["unit_id"], r["goal"])
-                for r in c.execute(
-                    f"SELECT unit_id,goal FROM leases WHERE {ACTIVE} AND {CURRENT_ENV}", (now, ledger.environment)
-                )
-            }
-            units = []
-            for uid, u in catalog.items():
-                if any(
-                    u["id" if key == "unit" else key] != value
-                    for key, value in query.items()
-                ):
-                    continue
-                goal = digest(u["statement"])
-                if uid in study.retired:
-                    status = 'withdrawn'
-                elif ledger.closed(c, uid, study):
-                    status = "landed"
-                elif wait_until(c, uid, goal, now, ledger.environment):
-                    status = "pr_pending"
-                elif (uid, goal) in busy:
-                    status = "leased"
-                else:
-                    status = "open"
-                units.append(dict(u, status=status, price=ledger.price(u)))
-            if path == "/live":
-                return pages.live_page(ledger.leaderboard(c), units, now, refresh)
+            required(q.keys() <= allowed, "unknown catalog filter")
+            units = _catalog_units(ledger, c, study, now, q)
             if path == "/desk/row":
-                row = units[0]
-                handbacks = ledger.handbacks(c, row)
-                if handbacks:
-                    row['handbacks'] = handbacks
-                if row['kind'] in ('search', 'value'):
-                    answer = c.execute("""SELECT x.pr, a.payload FROM contributions x
-                        JOIN receipts m ON m.kind='merged' AND m.pr=x.pr
-                        JOIN receipts a ON a.kind='accepted' AND a.pr=x.pr AND a.head=m.head AND a.base=m.base
-                        WHERE x.unit_id=? AND x.reduction=0 AND json_extract(a.payload,'$.statement_sha256')=?
-                        AND json_extract(a.payload,'$.answer') IS NOT NULL""", (row['id'], digest(row['statement']))).fetchone()
-                    if answer:
-                        row['verified_answer'] = dict(json.loads(answer['payload'])['answer'], pr=answer['pr'])
-                return row
+                return _enrich_unit_row(ledger, c, units[0])
             if path == "/desk/stats":
                 counts = {
                     s: sum(u["status"] == s for u in units)
                     for s in ("open", "leased", "pr_pending", "landed")
                 }
                 if study.retired:
-                    counts['withdrawn'] = len(study.retired)
+                    counts["withdrawn"] = len(study.retired)
                 n, points = c.execute(
                     "SELECT count(*),coalesce(sum(points),0) FROM contributions"
                 ).fetchone()
-                forecast_points = FORECAST_POINTS * c.execute('SELECT count(*) FROM forecasts').fetchone()[0]
+                forecast_points = (
+                    FORECAST_POINTS
+                    * c.execute("SELECT count(*) FROM forecasts").fetchone()[0]
+                )
                 return {
                     "schema": "pbqp-stats/1",
                     "proof_points": points,
@@ -165,33 +403,95 @@ def public_read(ledger, path, query, now):
                 "base_branch": ledger.base_branch,
                 "units": units,
             }
+
+        if path in ("/desk/head", "/desk/live.json", "/feed.atom"):
+            required(not query, "unexpected query option")
+            study = ledger.study(c)
+            units = _catalog_units(ledger, c, study, now)
+            board = ledger.leaderboard(c)
+            if path == "/desk/head":
+                return _head_snapshot(
+                    ledger, c, board, units, study, _models_report(ledger, board), now
+                )
+            if path == "/desk/live.json":
+                return _live_snapshot(ledger, c, board, units, now)
+            return site_views.atom_feed(board, now)
+
+        unit_id = pages.unit_slug(path)
+        if unit_id:
+            required(not query, "unexpected unit option")
+            study = ledger.study(c)
+            all_units = _catalog_units(ledger, c, study, now)
+            match = next((u for u in all_units if u["id"] == unit_id), None)
+            if match is None:
+                raise DeskError(404, "unknown unit")
+            board = ledger.leaderboard(c)
+            head = _head_snapshot(
+                ledger, c, board, all_units, study, _models_report(ledger, board), now
+            )
+            return site_views.unit_page(
+                board,
+                _enrich_unit_row(ledger, c, match),
+                all_units,
+                digest(match["statement"]),
+                head,
+                now,
+                lang=lang,
+            )
+
         handle = pages.agent_handle(path)
         if handle:
             required(query.keys() <= {"id"}, "unexpected profile option")
-            return pages.agent_page(ledger.leaderboard(c), handle, query.get("id"))
+            board = ledger.leaderboard(c)
+            return pages.agent_page(board, handle, query.get("id"), lang=lang)
+
+        if path == "/live":
+            required(query in ({}, {"refresh": "60"}), "unexpected live option")
+            refresh = bool(query)
+            study = ledger.study(c)
+            units = _catalog_units(ledger, c, study, now)
+            board = ledger.leaderboard(c)
+            head = _head_snapshot(
+                ledger, c, board, units, study, _models_report(ledger, board), now
+            )
+            return pages.live_page(board, units, now, refresh, head=head, lang=lang)
+
+        if path == "/desk":
+            allowed = {"program", "level", "kind", "status"}
+            required(query.keys() <= allowed, "unexpected desk filter")
+            study = ledger.study(c)
+            units = _catalog_units(ledger, c, study, now)
+            board = ledger.leaderboard(c)
+            head = _head_snapshot(
+                ledger, c, board, units, study, _models_report(ledger, board), now
+            )
+            return site_views.desk_page(board, units, head, query, now, lang=lang)
+
         required(not query, "unexpected query option")
         board = ledger.leaderboard(c)
-        if path == "/leaderboard":
-            return pages.leaderboard_page(board)
         if path == "/desk/leaderboard":
             return board
-        # Only aggregate labels actually supplied by participants; never infer a model
-        # from the author's name or attribute anonymous work to a fictional model.
-        models = {}
-        for row in board["contributions"]:
-            label = row["model"]
-            if not label or label == "unknown":
-                continue
-            m = models.setdefault(
-                label, {"label": label, "points": 0, "contributions": 0}
-            )
-            m["points"] += row["points"]
-            m["contributions"] += 1
-        report = {
-            "schema": "pbqp-model-labels/1",
-            "source": "self-reported",
-            "repo": ledger.repo,
-            "season": 1,
-            "models": sorted(models.values(), key=lambda m: (-m["points"], m["label"])),
-        }
-        return pages.models_page(report) if path == "/models" else report
+        report = _models_report(ledger, board)
+        if path == "/desk/models":
+            return report
+        if path == "/leaderboard":
+            return pages.leaderboard_page(board, lang=lang)
+        if path == "/models":
+            return pages.models_page(report, board=board, lang=lang)
+
+        study = ledger.study(c)
+        units = _catalog_units(ledger, c, study, now)
+        head = _head_snapshot(ledger, c, board, units, study, report, now)
+        if path == "/":
+            return site_views.home_page(board, report, units, head, now, lang=lang)
+        if path == "/programs":
+            return site_views.programs_page(board, units, head, now, lang=lang)
+        if path == "/graveyard":
+            return site_views.graveyard_page(board, units, head, now, lang=lang)
+        if path == "/how":
+            return site_views.how_page(board, head, now, lang=lang)
+        if path == "/reproduce":
+            return site_views.reproduce_page(board, head, now, lang=lang)
+        if path == "/status":
+            return site_views.status_page(board, units, head, now, lang=lang)
+        raise DeskError(404, "unknown desk endpoint")
