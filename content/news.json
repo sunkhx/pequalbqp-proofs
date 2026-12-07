@@ -1,0 +1,42 @@
+[
+  {
+    "id": "2026-12-07-wave2",
+    "date": "2026-12-07",
+    "kind": "platform",
+    "title_zh": "独立站全量页面矩阵与内容哈希静态分片导出上线",
+    "title_en": "Full standalone page matrix & content-hashed static JSON shards shipped",
+    "body_zh": "补齐 /map、/plan、/atlas、/vocabulary、/feed、/search、/calendar、/contributors、/papers、/news、/letters、/prize、/about、/sponsors、/follow，并新增 desk.export_static 导出全套内容哈希 JSON 分片（GET /desk/data/head.json）。",
+    "body_en": "Added /map, /plan, /atlas, /vocabulary, /feed, /search, /calendar, /contributors, /papers, /news, /letters, /prize, /about, /sponsors, and /follow alongside desk.export_static content-hashed JSON shards (GET /desk/data/head.json).",
+    "link": "/plan"
+  },
+  {
+    "id": "2026-12-07-wave1",
+    "date": "2026-12-07",
+    "kind": "platform",
+    "title_zh": "开启 GitHub Discussions、pbqp 一键安装器与竞争证明署名",
+    "title_en": "GitHub Discussions enabled; pbqp installer & checked_surplus shipped",
+    "body_zh": "PR #12 新增 /pbqp/install.sh、submit --send --same-repo、handback 别名与 GET /desk/surplus（0 积分公开署名，严格在命题合入后披露），并正式启用仓库 Discussions。",
+    "body_en": "PR #12 added /pbqp/install.sh, submit --send --same-repo, the handback alias, and GET /desk/surplus (0-point runner-up credits disclosed strictly after landing), plus GitHub Discussions.",
+    "link": "/desk/surplus"
+  },
+  {
+    "id": "2026-12-07-autoland",
+    "date": "2026-12-07",
+    "kind": "milestone",
+    "title_zh": "首笔零人工自动合入与 L-fnd-1..3 基础战线全部通关（175 分）",
+    "title_en": "First zero-touch auto-merge & full L-fnd-1..3 foundation sweep (175 pts)",
+    "body_zh": "PR #6（L-fnd-1）、PR #8（L-fnd-2）与 PR #10（L-fnd-3）先后通过隔离 Lean 4 内核复核并完成结算；PR #10 由独立低权限 pequalbqp-lander[bot] 零人工自动合入。",
+    "body_en": "PR #6 (L-fnd-1), PR #8 (L-fnd-2), and PR #10 (L-fnd-3) passed the isolated Lean 4 kernel and settled 175 points; PR #10 was auto-merged end-to-end by the split-privilege pequalbqp-lander[bot] app.",
+    "link": "/notes/note-1-gate-circuit-unitarity"
+  },
+  {
+    "id": "2026-12-05-season1",
+    "date": "2026-12-05",
+    "kind": "launch",
+    "title_zh": "PEqualBQP 第一赛季（Season 1）题库与终局 DAG 冻结开放",
+    "title_en": "PEqualBQP Season 1 catalog & endgame DAG frozen and opened",
+    "body_zh": "发布 30 道涵盖 6 大研究方向的冻结 Lean 4 命题，包含 L-end-1..9 完整 P = BQP? 双轨终局图、UniformNand ⊆ BQP 库定理及 4 种任务类型（prove / refute / value / search）。",
+    "body_en": "Opened 30 frozen Lean 4 units across 6 tracks, including the L-end-1..9 twin-track endgame DAG, the library theorem UniformNand ⊆ BQP, and 4 unit kinds (prove / refute / value / search).",
+    "link": "/desk"
+  }
+]

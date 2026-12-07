@@ -4,7 +4,7 @@ from contextlib import closing
 import json
 from statistics import median
 
-from . import pages, site_views
+from . import export_static, extended_views, pages, site_views
 from .forecasts import POINTS as FORECAST_POINTS
 from .ledger import ACTIVE, CURRENT_ENV, DeskError, digest, required
 from .pending import wait_until
@@ -21,6 +21,7 @@ PUBLIC_CORS_PATHS = frozenset(
         "/desk/stats",
         "/desk/head",
         "/desk/live.json",
+        "/desk/data/head.json",
         "/desk/leaderboard",
         "/desk/surplus",
         "/desk/models",
@@ -32,10 +33,27 @@ HTML_STATIC_PATHS = frozenset(
         "/",
         "/live",
         "/desk",
+        "/board",
+        "/map",
+        "/plan",
+        "/atlas",
+        "/vocabulary",
+        "/feed",
+        "/search",
+        "/calendar",
+        "/contributors",
         "/programs",
         "/leaderboard",
         "/models",
         "/graveyard",
+        "/papers",
+        "/papers/how",
+        "/news",
+        "/letters",
+        "/prize",
+        "/about",
+        "/sponsors",
+        "/follow",
         "/how",
         "/reproduce",
         "/status",
@@ -569,7 +587,29 @@ def public_read(ledger, path, query, now, *, lang="zh"):
             )
             return pages.live_page(board, units, now, refresh, head=head, lang=lang)
 
-        if path == "/desk":
+        shard = pages.data_shard(path)
+        if shard is not None:
+            required(not query, "unexpected data shard option")
+            bundle = export_static.build_static_bundle(ledger, c, now)
+            if shard == "head.json":
+                return pages.JsonAsset(bundle["head_bytes"], immutable=False)
+            raw = bundle["objects"].get(shard)
+            if raw is None:
+                raise DeskError(404, "unknown data shard")
+            return pages.JsonAsset(raw, immutable=True)
+
+        note_id = pages.note_slug(path)
+        if note_id:
+            required(not query, "unexpected note option")
+            study = ledger.study(c)
+            all_units = _catalog_units(ledger, c, study, now)
+            board = ledger.leaderboard(c)
+            surplus = _surplus_proofs(ledger, c, board)
+            return extended_views.note_detail_page(
+                board, all_units, surplus, note_id, now, lang=lang
+            )
+
+        if path in ("/desk", "/board"):
             allowed = {"program", "level", "kind", "status"}
             required(query.keys() <= allowed, "unexpected desk filter")
             study = ledger.study(c)
@@ -579,6 +619,41 @@ def public_read(ledger, path, query, now, *, lang="zh"):
                 ledger, c, board, units, study, _models_report(ledger, board), now
             )
             return site_views.desk_page(board, units, head, query, now, lang=lang)
+
+        if path == "/map":
+            required(query.keys() <= {"program"}, "unexpected map filter")
+            study = ledger.study(c)
+            units = _catalog_units(ledger, c, study, now)
+            board = ledger.leaderboard(c)
+            head = _head_snapshot(
+                ledger, c, board, units, study, _models_report(ledger, board), now
+            )
+            return extended_views.map_page(board, units, head, query, now, lang=lang)
+
+        if path == "/vocabulary":
+            required(query.keys() <= {"q", "module"}, "unexpected vocabulary filter")
+            board = ledger.leaderboard(c)
+            return extended_views.vocabulary_page(board, query, now, lang=lang)
+
+        if path == "/feed":
+            required(query.keys() <= {"kind", "page"}, "unexpected feed option")
+            board = ledger.leaderboard(c)
+            surplus = _surplus_proofs(ledger, c, board)
+            return extended_views.feed_page(board, surplus, query, now, lang=lang)
+
+        if path == "/search":
+            required(query.keys() <= {"q", "type"}, "unexpected search option")
+            study = ledger.study(c)
+            units = _catalog_units(ledger, c, study, now)
+            board = ledger.leaderboard(c)
+            surplus = _surplus_proofs(ledger, c, board)
+            return extended_views.search_page(board, units, surplus, query, now, lang=lang)
+
+        if path == "/calendar":
+            required(query.keys() <= {"day"}, "unexpected calendar option")
+            board = ledger.leaderboard(c)
+            surplus = _surplus_proofs(ledger, c, board)
+            return extended_views.calendar_page(board, surplus, query, now, lang=lang)
 
         required(not query, "unexpected query option")
         board = ledger.leaderboard(c)
@@ -609,4 +684,27 @@ def public_read(ledger, path, query, now, *, lang="zh"):
             return site_views.reproduce_page(board, head, now, lang=lang)
         if path == "/status":
             return site_views.status_page(board, units, head, now, lang=lang)
+        surplus = _surplus_proofs(ledger, c, board)
+        if path == "/plan":
+            return extended_views.plan_page(board, units, head, now, lang=lang)
+        if path == "/atlas":
+            return extended_views.atlas_page(board, units, head, now, lang=lang)
+        if path == "/contributors":
+            return extended_views.contributors_page(board, surplus, now, lang=lang)
+        if path == "/papers":
+            return extended_views.papers_page(board, surplus, now, lang=lang)
+        if path == "/papers/how":
+            return extended_views.papers_how_page(board, now, lang=lang)
+        if path == "/news":
+            return extended_views.news_page(board, now, lang=lang)
+        if path == "/letters":
+            return extended_views.letters_page(board, now, lang=lang)
+        if path == "/prize":
+            return extended_views.prize_page(board, head, now, lang=lang)
+        if path == "/about":
+            return extended_views.about_page(board, now, lang=lang)
+        if path == "/sponsors":
+            return extended_views.sponsors_page(board, now, lang=lang)
+        if path == "/follow":
+            return extended_views.follow_page(board, now, lang=lang)
         raise DeskError(404, "unknown desk endpoint")

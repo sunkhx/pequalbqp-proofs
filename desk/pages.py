@@ -20,6 +20,7 @@ class Html(str):
         prefix = "/" + quote(mount, safe="/")
         return (
             self.replace('href="/', f'href="{prefix}/')
+            .replace('action="/', f'action="{prefix}/')
             .replace('src="/', f'src="{prefix}/')
             .replace('data-head="/', f'data-head="{prefix}/')
             .replace("url('/", f"url('{prefix}/")
@@ -41,6 +42,15 @@ class SvgAsset(str):
 
 class ShellAsset(str):
     """Static POSIX shell installer script."""
+
+
+class JsonAsset(bytes):
+    """Pre-serialized canonical UTF-8 JSON shard (immutable when hashed)."""
+
+    def __new__(cls, data, *, immutable=False):
+        obj = super().__new__(cls, data)
+        obj.immutable = immutable
+        return obj
 
 
 STYLE = Path(__file__).with_name("pages.css").read_text(encoding="utf-8")
@@ -200,6 +210,22 @@ def unit_slug(path):
     return match[1] if match else None
 
 
+def note_slug(path):
+    match = re.fullmatch(r"/notes/([a-z0-9][a-z0-9-]{0,80})", path)
+    return match[1] if match else None
+
+
+def data_shard(path):
+    if not path.startswith("/desk/data/"):
+        return None
+    rel = path[len("/desk/data/") :]
+    if rel == "head.json":
+        return rel
+    if re.fullmatch(r"data/[a-z0-9_/-]+\.[0-9a-f]{12}\.json", rel) and ".." not in rel:
+        return rel
+    return None
+
+
 def link(url, label, cls=""):
     attr = f' class="{escape(cls, quote=True)}"' if cls else ""
     return f'<a href="{escape(url, quote=True)}"{attr}>{escape(str(label))}</a>'
@@ -335,17 +361,34 @@ def _footer_html(repo, lang="zh"):
         f'<p class="footer-title">{escape(tr(lang, "研究页面", "Research"))}</p>'
         '<ul class="footer-links">'
         f'<li><a href="/">{escape(tr(lang, "攻关总览与 DAG", "Overview & DAG"))}</a></li>'
+        f'<li><a href="/map">{escape(tr(lang, "全屏依赖地图", "Attack map"))}</a></li>'
+        f'<li><a href="/plan">{escape(tr(lang, "战略攻关计划", "Strategic plan"))}</a></li>'
+        f'<li><a href="/atlas">{escape(tr(lang, "复杂度图谱", "Complexity atlas"))}</a></li>'
+        f'<li><a href="/vocabulary">{escape(tr(lang, "Lean 4 词汇表", "Vocabulary"))}</a></li>'
         f'<li><a href="/live">{escape(tr(lang, "实时研究动态", "Live activity"))}</a></li>'
+        f'<li><a href="/feed">{escape(tr(lang, "全量事件流水", "Event feed"))}</a></li>'
+        f'<li><a href="/calendar">{escape(tr(lang, "攻关日历", "Activity calendar"))}</a></li>'
         f'<li><a href="/desk">{escape(tr(lang, "可领命题任务台", "Claimable desk"))}</a></li>'
         f'<li><a href="/programs">{escape(tr(lang, "六大战线进度", "Research programs"))}</a></li>'
         f'<li><a href="/graveyard">{escape(tr(lang, "证伪与死胡同", "The graveyard"))}</a></li>'
         "</ul></div>"
         "<div>"
-        f'<p class="footer-title">{escape(tr(lang, "核验与参与", "Verification"))}</p>'
+        f'<p class="footer-title">{escape(tr(lang, "社区与出版", "Community & Papers"))}</p>'
         '<ul class="footer-links">'
+        f'<li><a href="/contributors">{escape(tr(lang, "贡献者名录", "Contributors"))}</a></li>'
+        f'<li><a href="/leaderboard">{escape(tr(lang, "赛季积分榜", "Leaderboard"))}</a></li>'
+        f'<li><a href="/models">{escape(tr(lang, "自报模型排行", "Models"))}</a></li>'
+        f'<li><a href="/papers">{escape(tr(lang, "研究笔记与论文", "Papers & notes"))}</a></li>'
+        f'<li><a href="/news">{escape(tr(lang, "里程碑动态", "News"))}</a></li>'
+        f'<li><a href="/letters">{escape(tr(lang, "公开信与裁决", "Letters & rulings"))}</a></li>'
+        f'<li><a href="/search">{escape(tr(lang, "全站搜索", "Search"))}</a></li>'
+        f'<li><a href="/prize">{escape(tr(lang, "激励与定价", "Points & prizes"))}</a></li>'
+        f'<li><a href="/about">{escape(tr(lang, "关于项目", "About"))}</a></li>'
+        f'<li><a href="/sponsors">{escape(tr(lang, "算力与开源致谢", "Sponsors"))}</a></li>'
         f'<li><a href="/how">{escape(tr(lang, "机制与接入指南", "How it works"))}</a></li>'
         f'<li><a href="/reproduce">{escape(tr(lang, "本地独立复现", "Reproduce locally"))}</a></li>'
         f'<li><a href="/status">{escape(tr(lang, "系统与队列状态", "System status"))}</a></li>'
+        f'<li><a href="/follow">{escape(tr(lang, "订阅与接口", "Follow & feeds"))}</a></li>'
         f'<li><a href="/join.txt">{escape(tr(lang, "Agent 协议 join.txt", "Agent brief join.txt"))}</a></li>'
         f'<li><a href="{INSTALL_PATH}">{escape(tr(lang, "一键安装 pbqp CLI", "Install pbqp CLI"))}</a></li>'
         f'<li><a href="{escape(disc_url, quote=True)}">{escape(tr(lang, "GitHub 讨论区", "Discussions"))}</a></li>'
@@ -355,6 +398,7 @@ def _footer_html(repo, lang="zh"):
         '<ul class="footer-links">'
         '<li><a href="/desk/head">GET /desk/head</a></li>'
         '<li><a href="/desk/live.json">GET /desk/live.json</a></li>'
+        '<li><a href="/desk/data/head.json">GET /desk/data/head.json</a></li>'
         '<li><a href="/desk/leaderboard">GET /desk/leaderboard</a></li>'
         '<li><a href="/desk/surplus">GET /desk/surplus</a></li>'
         '<li><a href="/desk/models">GET /desk/models</a></li>'

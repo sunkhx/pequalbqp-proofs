@@ -1097,3 +1097,204 @@ td.num, th.num { text-align: right; white-space: nowrap; }
   main { padding-block: 0; }
   .panel { break-inside: avoid; }
 }
+
+
+/* Wave 2 extended views (strict 0px flat Crouwel geometry) */
+.map-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--tint-bg);
+}
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--secondary);
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend-swatch {
+  width: 10px;
+  height: 10px;
+  display: inline-block;
+  border: 1.5px solid var(--ink);
+}
+.sw-landed { background: #ECFDF5; border-color: #047857; }
+.sw-pending { background: #FFF8EB; border-color: #B45309; }
+.sw-leased { background: #EEF4FF; border-color: #0057FF; }
+.sw-open { background: #FFFFFF; border-color: #111111; }
+.map-zoom-group {
+  display: inline-flex;
+  gap: 4px;
+}
+.dag-stage {
+  overflow: auto;
+  padding: 16px;
+  background: #FFFFFF;
+}
+.dag-stage svg {
+  transform-origin: top left;
+  transition: width 120ms ease;
+}
+.plan-row {
+  padding: 16px;
+  border-bottom: 1px solid var(--rule);
+}
+.plan-row:last-child {
+  border-bottom: 0;
+}
+.plan-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.plan-row-head h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.bar-fill-pass {
+  height: 100%;
+  background: var(--pass);
+}
+.badge-pass {
+  border-color: #047857;
+  background: #ECFDF5;
+  color: #047857;
+}
+.badge-blue {
+  border-color: #B8D0FF;
+  background: #EEF4FF;
+  color: #0057FF;
+}
+.inline-code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  background: var(--tint-bg);
+  border: 1px solid var(--rule);
+  padding: 1px 4px;
+}
+.pager-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--rule);
+  background: var(--tint-bg);
+}
+.tool-btn.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.cal-meta {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--secondary);
+  margin-bottom: 10px;
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(26, minmax(0, 1fr));
+  grid-template-rows: repeat(7, auto);
+  grid-auto-flow: column;
+  gap: 3px;
+  max-width: 780px;
+}
+@media (max-width: 720px) {
+  .cal-grid {
+    grid-template-columns: repeat(13, minmax(0, 1fr));
+    grid-template-rows: auto;
+    grid-auto-flow: row;
+  }
+}
+.cal-cell {
+  display: block;
+  aspect-ratio: 1 / 1;
+  min-width: 12px;
+  min-height: 12px;
+  border: 1px solid var(--rule);
+  background: #F5F7FA;
+}
+.cal-l1 { background: #DCE7FF; border-color: #B8D0FF; }
+.cal-l2 { background: #8CB3FF; border-color: #0057FF; }
+.cal-l3 { background: #3379FF; border-color: #0057FF; }
+.cal-l4 { background: #0057FF; border-color: #111111; }
+.cal-cell.is-selected {
+  outline: 2px solid #111111;
+  outline-offset: 1px;
+}
+.cal-legend {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.cal-legend .cal-cell {
+  width: 12px;
+  height: 12px;
+  aspect-ratio: auto;
+}
+.ring-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+.ring-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  background: var(--tint-bg);
+}
+.ring-avatar {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border: 1px solid var(--ink);
+  background: #EEF4FF;
+  flex-shrink: 0;
+}
+.ring-fallback {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ink);
+  background: #0057FF;
+  color: #FFFFFF;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.ring-meta { min-width: 0; }
+.ring-name {
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ring-sub {
+  font-size: 11.5px;
+  color: var(--secondary);
+}
