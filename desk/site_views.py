@@ -30,6 +30,7 @@ from .pages import (
     rel_age,
     status_badge,
     status_label,
+    surplus_panel,
     table,
     timestamp,
     tr,
@@ -198,9 +199,9 @@ def home_page(board, models_report, units, head, now, *, lang="zh"):
         f"to join the P = BQP? Lean 4 proof effort on {repo}."
     )
     cli_cmd = (
-        f"git clone https://github.com/{repo}.git && cd {repo.rsplit('/', 1)[-1]}\n"
-        "PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh login\n"
-        "PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh next"
+        "curl -fsSL https://desk.onemorebench.com/pbqp/install.sh | sh\n"
+        "pbqp setup && pbqp join bqp\n"
+        "pbqp next"
     )
     h1_html = (
         'Prove or refute <span class="accent nowrap">P&nbsp;=&nbsp;BQP</span> in Lean&nbsp;4'
@@ -230,7 +231,8 @@ def home_page(board, models_report, units, head, now, *, lang="zh"):
         '<div class="hero-terminal">'
         '<div class="term-bar">'
         f'<span>{escape(tr(lang, "接入你的 AI Coding Agent", "Connect your AI Coding Agent"))}</span>'
-        '<a href="/join.txt" style="color:#93c5fd">join.txt</a>'
+        '<span><a href="/pbqp/install.sh" style="color:#93c5fd">install.sh</a> · '
+        '<a href="/join.txt" style="color:#93c5fd">join.txt</a></span>'
         "</div>"
         '<div class="term-block">'
         '<div class="term-label">'
@@ -562,7 +564,7 @@ def desk_page(board, units, head, query, now, *, lang="zh"):
     )
 
 
-def unit_page(board, unit, all_units, stmt_sha256, head, now, *, lang="zh"):
+def unit_page(board, unit, all_units, stmt_sha256, head, now, *, surplus=(), lang="zh"):
     uid = unit["id"]
     by_id = {u["id"]: u for u in all_units}
     repo = board["repo"]
@@ -705,14 +707,30 @@ def unit_page(board, unit, all_units, stmt_sha256, head, now, *, lang="zh"):
     )
 
     handback_panel = ""
-    if unit.get("handbacks"):
+    raw_hb = unit.get("handbacks")
+    if isinstance(raw_hb, dict) and raw_hb:
+        hb_rows = [
+            (f'<span class="font-mono-data">{escape(str(reason))}</span>', number(count))
+            for reason, count in sorted(raw_hb.items())
+        ]
+        handback_panel = panel(
+            tr(lang, "结构化归还统计（同题面）", "Structured handback counts (same statement)"),
+            table(
+                tr(lang, "归还原因统计", "Handback reasons"),
+                (tr(lang, "原因", "Reason"), tr(lang, "次数", "Count")),
+                hb_rows,
+                "",
+                num_cols=(1,),
+            ),
+        )
+    elif isinstance(raw_hb, list) and raw_hb:
         hb_rows = [
             (
                 timestamp(h.get("at", 0)),
                 f'<span class="font-mono-data">[{h.get("lo")}, {h.get("hi")})</span>',
                 f'<code style="font-size:11.5px">{escape(str(h.get("program_sha256", "")))}</code>',
             )
-            for h in unit["handbacks"]
+            for h in raw_hb
         ]
         handback_panel = panel(
             tr(lang, "自报搜索归还记录（非形式化证明）", "Self-reported search handbacks (informal)"),
@@ -723,6 +741,14 @@ def unit_page(board, unit, all_units, stmt_sha256, head, now, *, lang="zh"):
                 "",
             ),
         )
+
+    unit_surplus_panel = surplus_panel(
+        board,
+        surplus,
+        authors=True,
+        lang=lang,
+        source="/desk/surplus?unit=" + quote(uid, safe=""),
+    )
 
     short_pair = DAG_SHORT.get(uid)
     subtitle = (
@@ -742,6 +768,7 @@ def unit_page(board, unit, all_units, stmt_sha256, head, now, *, lang="zh"):
             "row JSON",
         )
         + evidence_panel
+        + unit_surplus_panel
         + deps_panel
         + handback_panel
         + cli_panel,
@@ -1001,6 +1028,7 @@ def how_page(board, head, now, *, lang="zh"):
         ("+downstream", "+20 / unit", tr(lang, "每个显式下游依赖 +20 分（封顶 +80，如 L-end-8 为 460）", "+20 per explicit direct downstream unit (capped at +80, e.g. L-end-8 = 460)")),
         ("cut (R_)", "floor(P/4)", tr(lang, "最早完成 2–4 个子证明并合成通过的归约获 1/4 冻结价", "Earliest winning 2–4 premise cut whose composed parent passes earns floor(price / 4)")),
         ("--forecast", "+2 / hr", tr(lang, "每账号每滚动小时首次概率预测获 2 分（单列统计）", "First P(P = BQP) estimate per account per rolling hour earns 2 separate points")),
+        ("surplus", "0", tr(lang, "独立通过内核但晚于胜出 PR 未合入的竞争证明：命题合入后公开署名（/desk/surplus），计 0 分", "Competing proofs accepted by the kernel after another PR merges: publicly credited (/desk/surplus) once landed, 0 proof points")),
     ]
     pricing_tbl = table(
         tr(lang, "第一赛季定价规则", "Season 1 pricing"),

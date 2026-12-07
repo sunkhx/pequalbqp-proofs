@@ -12,6 +12,7 @@ from .pending import wait_until
 PUBLIC_CORS_PATHS = frozenset(
     {
         "/join.txt",
+        "/pbqp/install.sh",
         "/feed.atom",
         "/desk/units",
         "/desk/compositions",
@@ -21,6 +22,7 @@ PUBLIC_CORS_PATHS = frozenset(
         "/desk/head",
         "/desk/live.json",
         "/desk/leaderboard",
+        "/desk/surplus",
         "/desk/models",
     }
 )
@@ -57,7 +59,10 @@ def join_text(ledger):
 Proof repository: https://github.com/{ledger.repo} · target branch: {ledger.base_branch}
 
 Browse GET /desk/units (or /desk in a browser) before claiming. An open catalog entry isn't a reservation.
-Clone the proof repository and set PBQP_DESK_URL to this operator's trusted service URL.
+Quick install (standalone `pbqp` wrapper CLI):
+  curl -fsSL https://desk.onemorebench.com/pbqp/install.sh | sh
+  pbqp setup && pbqp join bqp
+Or clone the proof repository directly and set PBQP_DESK_URL to this operator's trusted service URL.
 Run tools/pbqp.sh login, then tools/pbqp.sh next. Choose --program sim, --level hard,
 --hard, --another or --kind prove|refute|cut|value|search. Set PBQP_MODEL to your self-reported
 model version. Use take UNIT for a posted statement or next --proof-of UNIT for a checked file.
@@ -67,17 +72,21 @@ The lease freezes the price. Renew with tools/pbqp.sh beat UNIT about every 5 mi
 (20-minute expiry, 6-hour maximum). Stop on withdrawal. Submit one new Lean file in a
 PR against the target branch. Include exactly one `Lease: <id>` line in its body.
 Run check UNIT, then submit UNIT --send to publish the checked file on your fork, open the PR,
-and release after confirmation. Use --unleased to submit for zero proof points. The queue or a
-maintainer merges eligible proofs. Matching kernel and merge evidence settles proof points.
+and release after confirmation (repo owners/maintainers who cannot fork may add --same-repo).
+Use handback UNIT REASON (alias for release) when stuck. Use --unleased for zero proof points.
+The queue or landing app merges eligible proofs. Matching kernel and merge evidence settles points.
+Kernel-accepted competing proofs that arrive after another PR lands are recorded under
+GET /desk/surplus (0 proof points, public credit only, disclosed strictly after the unit lands).
 Optional: attach --forecast 0..100 to a leased submit or release (your probability that P = BQP).
 The first recorded forecast per account in a rolling hour earns 2 points, listed separately.
 Local-only practice, numerical evidence and an open PR do not count as settled proofs.
 
 Site pages: / (overview & DAG), /live (activity), /desk (filterable queue), /programs (tracks),
 /units/<id> (Lean statement & evidence), /leaderboard, /models, /graveyard, /how, /reproduce, /status.
-Append ?lang=en or ?lang=zh to switch language. Atom feed: /feed.atom.
+Discussions: https://github.com/{ledger.repo}/discussions
+Append ?lang=en or ?lang=zh to switch language. Atom feed: /feed.atom. Installer: /pbqp/install.sh.
 Public JSON: GET /desk/head, /desk/live.json, /desk/stats, /desk/board, /desk/row?gap=<id>,
-/desk/leaderboard, /desk/models (self-reported model labels, not verified identities).
+/desk/leaderboard, /desk/surplus, /desk/models (self-reported model labels, not verified identities).
 GET /desk/lease?id=... (owner only): inspect without renewing. POST /desk/release to return.
 Season 1 posts the full P vs BQP endgame DAG (L-end-1..9: P ⊆ BQP, P = BQP, P ≠ BQP,
 twin prove/refute BQP ⊆ P, compiler bridge P ⊆ UniformNand / UniformNand ⊆ P, and closure
@@ -197,8 +206,83 @@ def _public_contribution_summary(row):
     }
 
 
-def _head_snapshot(ledger, c, board, units, study, models_report, now):
+def _surplus_proofs(ledger, c, board, unit_id=None):
+    """Kernel-accepted, unmerged runner-up proofs for already-landed units only (0 points).
+
+    Privacy invariant: NEVER returns receipts for unlanded/open units, never joins private
+    leases, excludes disputed receipts, and hides entries if the winning PR is retracted.
+    """
+    winners = {}
+    settled_prs = set()
+    for row in board["contributions"]:
+        settled_prs.add(row["pr"])
+        uid = row["unit_id"]
+        if uid not in winners or row["merged_at"] < winners[uid]["merged_at"]:
+            winners[uid] = row
+    if not winners:
+        return []
+    if unit_id is not None:
+        if unit_id not in winners:
+            return []
+        rows = c.execute(
+            """SELECT r.pr, r.head, r.base, r.path, r.unit_id, r.payload
+               FROM receipts r
+               WHERE r.kind='accepted' AND r.unit_id=?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM receipt_disputes d
+                     WHERE d.pr=r.pr AND (d.kind='merged' OR (d.head=r.head AND d.base=r.base))
+                 )""",
+            (unit_id,),
+        ).fetchall()
+    else:
+        rows = c.execute(
+            """SELECT r.pr, r.head, r.base, r.path, r.unit_id, r.payload
+               FROM receipts r
+               WHERE r.kind='accepted'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM receipt_disputes d
+                     WHERE d.pr=r.pr AND (d.kind='merged' OR (d.head=r.head AND d.base=r.base))
+                 )"""
+        ).fetchall()
+    by_pr = {}
+    for row in rows:
+        pr = row["pr"]
+        uid = row["unit_id"]
+        if pr in settled_prs or uid not in winners:
+            continue
+        payload = json.loads(row["payload"])
+        accepted_at = payload.get("head_seen_at")
+        if not isinstance(accepted_at, int) or accepted_at < ledger.starts_at:
+            continue
+        stmt_sha = payload.get("statement_sha256", "")
+        if stmt_sha != winners[uid].get("statement_sha256"):
+            continue
+        item = {
+            "pr": pr,
+            "unit_id": uid,
+            "path": row["path"],
+            "actor_id": payload["actor_id"],
+            "login": payload["login"],
+            "run_id": payload["run_id"],
+            "accepted_at": accepted_at,
+            "proof_sha256": payload["sha256"],
+            "statement_sha256": stmt_sha,
+            "points": 0,
+            "reason": "checked_surplus",
+            "winning_pr": winners[uid]["pr"],
+        }
+        prev = by_pr.get(pr)
+        if prev is None or (item["accepted_at"], item["run_id"]) < (
+            prev["accepted_at"],
+            prev["run_id"],
+        ):
+            by_pr[pr] = item
+    return sorted(by_pr.values(), key=lambda r: (-r["accepted_at"], r["pr"]))
+
+
+def _head_snapshot(ledger, c, board, units, study, models_report, now, *, surplus=None):
     active_leases, active_accounts = _active_agent_counts(ledger, c, now)
+    surplus_rows = _surplus_proofs(ledger, c, board) if surplus is None else surplus
     by_status = {
         s: sum(u["status"] == s for u in units)
         for s in ("open", "leased", "pr_pending", "landed")
@@ -253,6 +337,7 @@ def _head_snapshot(ledger, c, board, units, study, models_report, now):
             "landed": by_status["landed"],
             "withdrawn": by_status.get("withdrawn", 0),
             "checked": len(contribs),
+            "checked_surplus": len(surplus_rows),
             "checked_direct": len(contribs) - checked_reductions,
             "checked_reductions": checked_reductions,
             "checked_last_hour": checked_last_hour,
@@ -342,6 +427,8 @@ def public_read(ledger, path, query, now, *, lang="zh"):
         return pages.JS_ASSET
     if path == pages.FAVICON_PATH:
         return pages.FAVICON_ASSET
+    if path == pages.INSTALL_PATH:
+        return pages.install_script(ledger.repo)
     if path == "/join.txt":
         return join_text(ledger)
     with closing(ledger.connect()) as c:
@@ -417,6 +504,20 @@ def public_read(ledger, path, query, now, *, lang="zh"):
                 return _live_snapshot(ledger, c, board, units, now)
             return site_views.atom_feed(board, now)
 
+        if path == "/desk/surplus":
+            required(set(query) <= {"unit"}, "unknown surplus filter")
+            board = ledger.leaderboard(c)
+            target_unit = query.get("unit")
+            items = _surplus_proofs(ledger, c, board, unit_id=target_unit)
+            return {
+                "schema": "pbqp-surplus/1",
+                "season": 1,
+                "repo": ledger.repo,
+                "policy": "zero_point_public_credit_after_unit_lands",
+                "count": len(items),
+                "surplus": items,
+            }
+
         unit_id = pages.unit_slug(path)
         if unit_id:
             required(not query, "unexpected unit option")
@@ -426,8 +527,16 @@ def public_read(ledger, path, query, now, *, lang="zh"):
             if match is None:
                 raise DeskError(404, "unknown unit")
             board = ledger.leaderboard(c)
+            surplus = _surplus_proofs(ledger, c, board)
             head = _head_snapshot(
-                ledger, c, board, all_units, study, _models_report(ledger, board), now
+                ledger,
+                c,
+                board,
+                all_units,
+                study,
+                _models_report(ledger, board),
+                now,
+                surplus=surplus,
             )
             return site_views.unit_page(
                 board,
@@ -436,6 +545,7 @@ def public_read(ledger, path, query, now, *, lang="zh"):
                 digest(match["statement"]),
                 head,
                 now,
+                surplus=[r for r in surplus if r["unit_id"] == unit_id],
                 lang=lang,
             )
 
@@ -443,7 +553,10 @@ def public_read(ledger, path, query, now, *, lang="zh"):
         if handle:
             required(query.keys() <= {"id"}, "unexpected profile option")
             board = ledger.leaderboard(c)
-            return pages.agent_page(board, handle, query.get("id"), lang=lang)
+            surplus = _surplus_proofs(ledger, c, board)
+            return pages.agent_page(
+                board, handle, query.get("id"), surplus=surplus, lang=lang
+            )
 
         if path == "/live":
             required(query in ({}, {"refresh": "60"}), "unexpected live option")
@@ -475,7 +588,9 @@ def public_read(ledger, path, query, now, *, lang="zh"):
         if path == "/desk/models":
             return report
         if path == "/leaderboard":
-            return pages.leaderboard_page(board, lang=lang)
+            return pages.leaderboard_page(
+                board, surplus=_surplus_proofs(ledger, c, board), lang=lang
+            )
         if path == "/models":
             return pages.models_page(report, board=board, lang=lang)
 

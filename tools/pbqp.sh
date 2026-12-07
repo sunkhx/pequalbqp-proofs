@@ -17,7 +17,7 @@ tools/pbqp.sh take UNIT [--refute|--reduce]
 tools/pbqp.sh value UNIT K | search UNIT found CODE | search UNIT exhausted
 tools/pbqp.sh tidy UNIT [--refute|--reduce]  (remove Lean comments, keep the quantum claim)
 tools/pbqp.sh check UNIT [--refute|--reduce] [--allow-sorry]  (draft only with --allow-sorry)
-tools/pbqp.sh submit UNIT [--refute|--reduce] [--open|--send] [--unleased] [--forecast 0..100]
+tools/pbqp.sh submit UNIT [--refute|--reduce] [--open|--send] [--same-repo] [--unleased] [--forecast 0..100]
 
 For scored assignments, set PBQP_DESK_URL and run tools/pbqp.sh login.
 Without a Desk URL, next and take are local practice and earn no points.
@@ -25,7 +25,7 @@ Without a Desk URL, next and take are local practice and earn no points.
 --proof-of needs a configured Desk and the checked bytes already in this clone.
 It shares a unit only after each live holder's 30-minute head start; no extra capacity.
 Remote next and take also accept --another and --model MODEL.
-tools/pbqp.sh lease ID | beat ID | release ID REASON  (ID = lease ID or local unit ID)
+tools/pbqp.sh lease ID | beat ID | release ID REASON | handback ID REASON  (ID = lease ID or local unit ID)
 tools/pbqp.sh leaderboard
 tools/pbqp.sh profile {x|linkedin} --set HANDLE | --clear  (public attribution; old copies may remain)
 
@@ -34,6 +34,7 @@ number (1–999). Repeating take --reduce resumes the saved file for that unit.
 check UNIT uses the last selected mode. Keep renewing with beat UNIT while working.
 submit UNIT --send publishes only your checked file on a branch of your fork,
 renews the lease, opens the PR and hands the unit back. Retry after a lost reply.
+Add --same-repo only if you have direct push access and cannot fork your own repository.
 For an already published branch, submit previews the PR; --open creates it.
 Use --unleased for zero proof points. Optional on release or scored submission:
 --forecast NN gives your percent probability of P = BQP (one award per rolling hour).
@@ -109,6 +110,8 @@ case "$cmd" in
   -h|--help|help) usage ;;
   setup) cmd_setup "$@" ;;
   list) cmd_list "$@" ;;
+  handback)
+    exec python3 -I "$ROOT/tools/desk_client.py" release "$@" ;;
   login|lease|beat|release|leaderboard|profile|next|take|value|search|check|tidy|submit)
     exec python3 -I "$ROOT/tools/desk_client.py" "$cmd" "$@" ;;
   *) usage; exit 1 ;;

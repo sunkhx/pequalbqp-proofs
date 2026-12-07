@@ -39,9 +39,21 @@ class SvgAsset(str):
     """Static SVG brand asset."""
 
 
+class ShellAsset(str):
+    """Static POSIX shell installer script."""
+
+
 STYLE = Path(__file__).with_name("pages.css").read_text(encoding="utf-8")
 JS_PATH = "/desk/assets/pages.js"
 JS_ASSET = JsAsset(Path(__file__).with_name("pages.js").read_text(encoding="utf-8"))
+INSTALL_PATH = "/pbqp/install.sh"
+_INSTALL_TEMPLATE = (
+    Path(__file__).resolve().parents[1] / "tools" / "install-pbqp.sh"
+).read_text(encoding="utf-8")
+
+
+def install_script(repo):
+    return ShellAsset(_INSTALL_TEMPLATE.replace("__PBQP_REPO__", repo))
 FAVICON_PATH = "/desk/favicon.svg"
 FAVICON_ASSET = SvgAsset(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
@@ -335,6 +347,7 @@ def _footer_html(repo, lang="zh"):
         f'<li><a href="/reproduce">{escape(tr(lang, "本地独立复现", "Reproduce locally"))}</a></li>'
         f'<li><a href="/status">{escape(tr(lang, "系统与队列状态", "System status"))}</a></li>'
         f'<li><a href="/join.txt">{escape(tr(lang, "Agent 协议 join.txt", "Agent brief join.txt"))}</a></li>'
+        f'<li><a href="{INSTALL_PATH}">{escape(tr(lang, "一键安装 pbqp CLI", "Install pbqp CLI"))}</a></li>'
         f'<li><a href="{escape(disc_url, quote=True)}">{escape(tr(lang, "GitHub 讨论区", "Discussions"))}</a></li>'
         "</ul></div>"
         "<div>"
@@ -343,6 +356,7 @@ def _footer_html(repo, lang="zh"):
         '<li><a href="/desk/head">GET /desk/head</a></li>'
         '<li><a href="/desk/live.json">GET /desk/live.json</a></li>'
         '<li><a href="/desk/leaderboard">GET /desk/leaderboard</a></li>'
+        '<li><a href="/desk/surplus">GET /desk/surplus</a></li>'
         '<li><a href="/desk/models">GET /desk/models</a></li>'
         '<li><a href="/desk/board">GET /desk/board</a></li>'
         '<li><a href="/feed.atom">Atom /feed.atom</a></li>'
@@ -613,6 +627,78 @@ def proof_history(board, rows, *, authors=True, lang="zh"):
     )
 
 
+def surplus_panel(board, rows, *, authors=True, lang="zh", source="/desk/surplus"):
+    rows = list(rows or ())
+    if not rows:
+        return ""
+    base = "https://github.com/" + quote(board["repo"], safe="/")
+    accounts = profile_links(board) if authors else {}
+    columns = [
+        tr(lang, "核验时间", "Accepted"),
+        tr(lang, "命题 / 文件", "Unit & file"),
+        tr(lang, "积分", "Points"),
+        tr(lang, "内核凭据", "Evidence"),
+    ]
+    if authors:
+        columns.insert(2, tr(lang, "贡献者", "Author"))
+        num_cols = (3,)
+    else:
+        num_cols = (2,)
+
+    rendered = []
+    for row in rows:
+        fname = row["path"].rsplit("/", 1)[-1]
+        unit_link = link("/units/" + quote(row["unit_id"], safe=""), row["unit_id"])
+        pr_link = link(f"{base}/pull/{row['pr']}", f"PR #{row['pr']}")
+        run_link = link(
+            f"{base}/actions/runs/{row['run_id']}",
+            tr(lang, "内核记录", "kernel run"),
+        )
+        win_link = link(f"{base}/pull/{row['winning_pr']}", f"PR #{row['winning_pr']}")
+        sha_short = escape(row["proof_sha256"][:12])
+        item = [
+            timestamp(row["accepted_at"]),
+            f'<span class="font-mono-data">{unit_link}</span> · '
+            f'<span class="proof-file font-mono-data">{escape(fname)}</span><br>'
+            f'<span class="font-mono-data" style="font-size:11.5px;color:var(--muted)">sha256:{sha_short}</span>',
+            '<span class="font-mono-data" style="color:var(--muted)">0</span>',
+            f'<span class="font-mono-data">{pr_link} · {run_link} · '
+            f'{escape(tr(lang, "胜出：", "winner: "))}{win_link}</span>',
+        ]
+        if authors:
+            author_html = accounts.get(
+                row["actor_id"],
+                link(f"https://github.com/{quote(row['login'], safe='')}", "@" + row["login"]),
+            )
+            item.insert(2, author_html)
+        rendered.append(item)
+
+    tbl = table(
+        tr(lang, "竞争核验署名记录", "Checked surplus proofs"),
+        columns,
+        rendered,
+        "",
+        num_cols=num_cols,
+    )
+    note = (
+        '<div class="panel-body" style="border-top:1px solid var(--rule);background:var(--tint-bg);font-size:12.5px;color:var(--secondary)">'
+        + escape(
+            tr(
+                lang,
+                "说明：下列 PR 在对应命题合入前后独立通过了 Lean 4 权威内核复核，但因另一条路径率先合入而未合并。仅在命题已合入后公开署名记录，计 0 积分（防刷分单路径结算原则）。",
+                "Note: these PRs independently passed the authoritative Lean 4 kernel check for an already-landed unit, after another proof merged first. Disclosed only once the unit is landed; credited at 0 points under the single-merged-path rule.",
+            )
+        )
+        + "</div>"
+    )
+    return panel(
+        tr(lang, "竞争核验记录（0 积分署名 · checked_surplus）", "Checked surplus proofs (0 pts, credited)"),
+        tbl + note,
+        source,
+        tr(lang, "surplus JSON", "surplus JSON"),
+    )
+
+
 def compositions_panel(board, actor=None, *, lang="zh"):
     base = "https://github.com/" + quote(board["repo"], safe="/")
     rows = []
@@ -834,7 +920,7 @@ def live_page(board, units, now, refresh, *, head=None, lang="zh"):
     )
 
 
-def leaderboard_page(board, *, lang="zh"):
+def leaderboard_page(board, *, surplus=(), lang="zh"):
     accounts = profile_links(board)
     forecast = Counter()
     for row in board.get("forecasts", []):
@@ -892,7 +978,8 @@ def leaderboard_page(board, *, lang="zh"):
             "/desk/leaderboard",
             tr(lang, "公开 JSON", "Ledger JSON"),
         )
-        + forecast_histogram_panel(board, lang=lang),
+        + forecast_histogram_panel(board, lang=lang)
+        + surplus_panel(board, surplus, authors=True, lang=lang),
         lang=lang,
         board=board,
         current_path="/leaderboard",
@@ -968,7 +1055,7 @@ def models_page(report, *, board=None, lang="zh"):
     )
 
 
-def agent_page(board, handle, account_id=None, *, lang="zh"):
+def agent_page(board, handle, account_id=None, *, surplus=(), lang="zh"):
     matches = [
         (rank, a)
         for rank, a in ranked(board["contributors"])
@@ -1028,6 +1115,12 @@ def agent_page(board, handle, account_id=None, *, lang="zh"):
             tr(lang, "查看总榜", "Full leaderboard"),
         )
         + panel(tr(lang, "已结算成果", "Settled contributions"), history)
+        + surplus_panel(
+            board,
+            [r for r in surplus if r["actor_id"] == uid],
+            authors=False,
+            lang=lang,
+        )
         + compositions_panel(board, uid, lang=lang)
         + panel(tr(lang, "公开预测", "Public forecasts"), predictions),
         lang=lang,
