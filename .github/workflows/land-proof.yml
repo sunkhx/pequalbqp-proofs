@@ -1,0 +1,160 @@
+# Automated proof landing and witnessed FAULT retry queue.
+# Strictly separated from authoritative.yml so kernel checking stays read-only.
+# Mirrors open-goat/pequalnp-proofs's split-privilege design:
+#   1. `plan` runs read-only with GITHUB_TOKEN and inspects no secrets.
+#   2. `apply` runs only on main inside `environment: land-by-push`, mints a single-repo,
+#      action-scoped short-lived GitHub App token (never written to disk or outputs),
+#      unsets the App private key before executing the action, and revokes the token on exit.
+#   3. No contributor code or Outside/ tree is ever checked out or executed.
+name: Land verified proofs
+
+on:
+  workflow_run:
+    workflows: ['Proof verification']
+    types: [completed]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Inspect and print the selected action without merging or retrying'
+        required: false
+        type: boolean
+        default: false
+      pr:
+        description: 'Optional pull request number to inspect'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: land-proof
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+      actions: read
+    outputs:
+      action: ${{ steps.select.outputs.action }}
+      pr: ${{ steps.select.outputs.pr }}
+      head: ${{ steps.select.outputs.head }}
+      base: ${{ steps.select.outputs.base }}
+      run_id: ${{ steps.select.outputs.run_id }}
+      path: ${{ steps.select.outputs.path }}
+      attempt: ${{ steps.select.outputs.attempt }}
+    steps:
+      - name: Refuse a run from another branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: run from $DEFAULT_BRANCH only"; exit 1; }
+          [ "$DEFAULT_BRANCH" = "main" ] || { echo "REFUSED: default branch must be main"; exit 1; }
+
+      - name: Fetch only land_proof.py from this trusted commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/base"
+          git -C "$RUNNER_TEMP/base" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$RUNNER_TEMP/base" fetch -q --depth 1 --filter=blob:none origin "$GITHUB_SHA"
+          mkdir -m 700 "$RUNNER_TEMP/scripts"
+          git -C "$RUNNER_TEMP/base" show "$GITHUB_SHA:.github/scripts/land_proof.py" > "$RUNNER_TEMP/scripts/land_proof.py"
+          rm -rf "$RUNNER_TEMP/base"
+
+      - name: Select at most one eligible proof action
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+          LAND_PR: ${{ inputs.pr }}
+          AUTO_LAND: ${{ vars.PBQP_AUTO_LAND }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          plan="$(python3 -I "$RUNNER_TEMP/scripts/land_proof.py" select --github-output "$GITHUB_OUTPUT")"
+          echo "Plan: $plan"
+          {
+            echo "### Land queue plan"
+            echo "- \`PBQP_AUTO_LAND\`: \`${AUTO_LAND:-false}\`"
+            echo "- \`dry_run\`: \`${DRY_RUN:-false}\`"
+            echo "- \`plan\`: \`$plan\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    needs: plan
+    if: >-
+      needs.plan.outputs.action != 'none' &&
+      vars.PBQP_AUTO_LAND == 'true' &&
+      inputs.dry_run != true &&
+      github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: land-by-push
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse a run from another branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: run from $DEFAULT_BRANCH only"; exit 1; }
+          [ "$DEFAULT_BRANCH" = "main" ] || { echo "REFUSED: default branch must be main"; exit 1; }
+
+      - name: Fetch only landing scripts from this trusted commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/base"
+          git -C "$RUNNER_TEMP/base" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$RUNNER_TEMP/base" fetch -q --depth 1 --filter=blob:none origin "$GITHUB_SHA"
+          mkdir -m 700 "$RUNNER_TEMP/scripts"
+          for f in land-app-token.mjs land_proof.py; do
+            git -C "$RUNNER_TEMP/base" show "$GITHUB_SHA:.github/scripts/$f" > "$RUNNER_TEMP/scripts/$f"
+          done
+          rm -rf "$RUNNER_TEMP/base"
+
+      - name: Mint scoped Landing App token, apply action, and revoke token
+        env:
+          LAND_APP_ID: ${{ secrets.LAND_APP_ID }}
+          LAND_APP_KEY: ${{ secrets.LAND_APP_KEY }}
+          LAND_TOKEN_SCOPE: ${{ needs.plan.outputs.action }}
+          PLAN_ACTION: ${{ needs.plan.outputs.action }}
+          PLAN_PR: ${{ needs.plan.outputs.pr }}
+          PLAN_HEAD: ${{ needs.plan.outputs.head }}
+          PLAN_BASE: ${{ needs.plan.outputs.base }}
+          PLAN_RUN_ID: ${{ needs.plan.outputs.run_id }}
+          PLAN_PATH: ${{ needs.plan.outputs.path }}
+          PLAN_ATTEMPT: ${{ needs.plan.outputs.attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOKEN="$(node "$RUNNER_TEMP/scripts/land-app-token.mjs")"
+          printf '::add-mask::%s\n' "$TOKEN"
+          cleanup() {
+            if [ -n "${TOKEN:-}" ]; then
+              printf '%s' "$TOKEN" | node "$RUNNER_TEMP/scripts/land-app-token.mjs" --revoke || true
+              unset TOKEN
+            fi
+          }
+          trap cleanup EXIT
+          unset LAND_APP_ID LAND_APP_KEY
+          result="$(GH_TOKEN="$TOKEN" python3 -I "$RUNNER_TEMP/scripts/land_proof.py" apply)"
+          echo "Result: $result"
+          {
+            echo "### Land queue result"
+            echo "- \`result\`: \`$result\`"
+          } >> "$GITHUB_STEP_SUMMARY"

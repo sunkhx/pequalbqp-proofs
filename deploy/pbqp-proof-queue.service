@@ -1,0 +1,20 @@
+[Unit]
+Description=PEqualBQP operator proof queue cycle (one verified merge or FAULT retry)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pbqp
+Group=pbqp
+WorkingDirectory=/opt/pequalbqp-proofs
+Environment=PBQP_DESK_DB=/var/lib/pbqp-desk/desk.sqlite
+# Point GH_CONFIG_DIR at a dedicated, non-bypassing operator account or App token file.
+EnvironmentFile=-/etc/pbqp-desk/proof-queue.env
+RuntimeDirectory=pbqp-proof-queue
+ExecStart=/usr/bin/flock -n /run/pbqp-proof-queue/lock /usr/bin/python3 -I -m desk.proof_queue --apply
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/opt/pequalbqp-proofs /var/lib/pbqp-desk
+TimeoutStartSec=90
