@@ -558,8 +558,9 @@ def _tracked_head():
     return fork, branch, head
 
 
-def _existing_pr(repo, base, fork, branch, head, lid):
+def _existing_pr(repo, base, fork, branch, head, lid, *, author=None):
     owner = fork.split('/')[0]
+    expected_author = author or owner
     query = urlencode(dict(state='all', base=base, head=f'{owner}:{branch}', per_page=100))
     pages = _github(f'repos/{repo}/pulls?{query}', '--paginate', '--slurp')
     for page in pages:
@@ -573,7 +574,7 @@ def _existing_pr(repo, base, fork, branch, head, lid):
                     raise DeskError('An open PR for this branch reports a different head. Retry after it updates.')
                 continue
             lines = [line for line in (pr['body'] or '').replace('\r\n', '\n').split('\n') if line.startswith('Lease:')]
-            if lines != ([f'Lease: {lid}'] if lid else []) or pr['user']['login'].lower() != owner.lower():
+            if lines != ([f'Lease: {lid}'] if lid else []) or pr['user']['login'].lower() != expected_author.lower():
                 raise DeskError('Existing PR has a different author or Lease line. Inspect it before submitting.')
             return pr
     return None
@@ -708,24 +709,49 @@ def submit(desk, args, unit, *, reclaimed=False):
     repo, base = _pr_target(record)
     lid = record['id']
     user = _github('user')['login']
+    same_repo = bool(getattr(args, 'same_repo', False))
     if args.send:
-        # Choose the GitHub user's own fork. Resolve names again on GitHub before any push.
-        forks = set()
-        for name in _git('remote').decode().splitlines():
-            url = _git('remote', 'get-url', '--', name).decode().strip()
-            match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^?#]+)', url)
-            candidate = match[1].removesuffix('.git') if match else ''
-            if _valid_repo(candidate) and candidate.split('/')[0].lower() == user.lower() and candidate.lower() != repo.lower():
-                forks.add(candidate)
-        if len(forks) != 1:
-            raise DeskError('Configure one GitHub remote for your own fork of the assigned repository.')
-        fork = forks.pop()
+        if same_repo:
+            matched = set()
+            for name in _git('remote').decode().splitlines():
+                url = _git('remote', 'get-url', '--', name).decode().strip()
+                match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^?#]+)', url)
+                candidate = match[1].removesuffix('.git') if match else ''
+                if _valid_repo(candidate) and candidate.lower() == repo.lower():
+                    matched.add(repo)
+            if not matched:
+                raise DeskError('Configure a GitHub remote pointing to the assigned repository for --same-repo.')
+            fork = repo
+        else:
+            # Choose the GitHub user's own fork. Resolve names again on GitHub before any push.
+            forks = set()
+            for name in _git('remote').decode().splitlines():
+                url = _git('remote', 'get-url', '--', name).decode().strip()
+                match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^?#]+)', url)
+                candidate = match[1].removesuffix('.git') if match else ''
+                if _valid_repo(candidate) and candidate.split('/')[0].lower() == user.lower() and candidate.lower() != repo.lower():
+                    forks.add(candidate)
+            if len(forks) != 1:
+                if user.lower() == repo.split('/')[0].lower():
+                    raise DeskError(
+                        'Configure one GitHub remote for your own fork of the assigned repository. '
+                        '(Repository owners cannot fork their own repo; rerun with --same-repo.)'
+                    )
+                raise DeskError('Configure one GitHub remote for your own fork of the assigned repository.')
+            fork = forks.pop()
         mode, rel = _checked_proof(unit, record, args.mode, None)
     else:
         fork, branch, head = _tracked_head()
         mode, rel = _checked_proof(unit, record, args.mode, head)
     info = _github(f'repos/{fork}')
-    if (fork.lower() == repo.lower() or info['full_name'].lower() != fork.lower() or info['fork'] is not True
+    if same_repo:
+        can_push = ((info.get('permissions') or {}).get('push') is True
+                    or (info.get('owner') or {}).get('login', '').lower() == user.lower())
+        if fork.lower() != repo.lower() or info['full_name'].lower() != repo.lower() or not can_push:
+            raise DeskError('With --same-repo, the remote must be the assigned repository with push access.')
+        if not args.send and branch == base:
+            raise DeskError('Refusing to open a same-repo PR from the target base branch itself.')
+    elif (fork.lower() == repo.lower() or info['full_name'].lower() != fork.lower() or info['fork'] is not True
             or user.lower() != fork.split('/')[0].lower() or info['owner']['login'].lower() != user.lower()
             or repo.lower() not in [(info.get(key) or {}).get('full_name', '').lower() for key in ('parent', 'source')]):
         raise DeskError('The tracking remote must be your own fork of the assigned repository.')
@@ -746,7 +772,7 @@ def submit(desk, args, unit, *, reclaimed=False):
         previous = _git('for-each-ref', '--format=%(refname:strip=2) %(objectname)', 'refs/heads/' + prefix)
         prepared = dict(line.split() for line in previous.decode().splitlines())
         for old_branch, first_head in prepared.items():
-            existing = _existing_pr(repo, base, fork, old_branch, set(prepared.values()), lid)
+            existing = _existing_pr(repo, base, fork, old_branch, set(prepared.values()), lid, author=user)
             if not existing:
                 continue
             old_head = existing['head']['sha']
@@ -775,7 +801,7 @@ def submit(desk, args, unit, *, reclaimed=False):
                 if _github(base_ref)['object']['sha'] != base_sha:
                     raise DeskError('Target moved during refresh; rerun submit.')
                 _git('push', '--no-follow-tags', f'https://github.com/{fork}.git', f'{fresh}:refs/heads/{old_branch}')
-                existing = _existing_pr(repo, base, fork, old_branch, fresh, lid)
+                existing = _existing_pr(repo, base, fork, old_branch, fresh, lid, author=user)
                 if not existing:
                     raise DeskError('Waiting for GitHub to confirm the refreshed PR; rerun submit.')
             return _finish_submit(desk, repo, existing, lease, args.forecast, True)
@@ -784,7 +810,7 @@ def submit(desk, args, unit, *, reclaimed=False):
     head_ref = f'repos/{fork}/git/ref/heads/{branch}'
     if not args.send and _github(head_ref)['object']['sha'] != head:
         raise DeskError('Your published fork branch must point at the current local HEAD.')
-    existing = _existing_pr(repo, base, fork, branch, head, lid)
+    existing = _existing_pr(repo, base, fork, branch, head, lid, author=user)
     if existing:
         return _finish_submit(desk, repo, existing, lease, args.forecast, args.open or args.send)
     if lease is not None and (lease.get('live') is not True or lease.get('withdrawn') is not False):
@@ -800,7 +826,8 @@ def submit(desk, args, unit, *, reclaimed=False):
         raise DeskError('The target branch no longer matches the frozen statement and mode.')
     verb = {'check': 'Prove', 'reduce': 'Reduce', 'refute': 'Refute'}[mode]
     text = f'Lease: {lid}' if lid else 'Unleased contribution (zero proof points).'
-    body = dict(title=f'{verb} {uid}', head=f'{user}:{branch}', base=base, body=text)
+    head_owner = fork.split('/')[0]
+    body = dict(title=f'{verb} {uid}', head=f'{head_owner}:{branch}', base=base, body=text)
     if args.send:
         if (_git('rev-parse', f'{head}^').decode().strip() != base_sha
                 or _git('diff-tree', '-r', '--no-commit-id', '--name-status', base_sha, head) != f'A\t{rel}\n'.encode()):
@@ -827,7 +854,7 @@ def submit(desk, args, unit, *, reclaimed=False):
         pr = _github(f'repos/{repo}/pulls', body=body)
     except subprocess.CalledProcessError:
         # Another caller may have created it, or GitHub may have lost the reply.
-        existing = _existing_pr(repo, base, fork, branch, head, lid)
+        existing = _existing_pr(repo, base, fork, branch, head, lid, author=user)
         if not existing:
             raise
         pr = existing
@@ -888,6 +915,7 @@ def main(argv=None):
             write = p.add_mutually_exclusive_group()
             write.add_argument('--open', action='store_true', help='open the published branch as a PR')
             write.add_argument('--send', action='store_true', help='commit and push only the checked file, open the PR, then release')
+            p.add_argument('--same-repo', action='store_true', help='push the single-file branch to the assigned repository itself (for repo owners/maintainers who cannot fork)')
             p.add_argument('--unleased', action='store_true', help='submit a zero-point proof without claiming')
             p.add_argument('--forecast', type=_forecast)
         modes = p.add_mutually_exclusive_group()
