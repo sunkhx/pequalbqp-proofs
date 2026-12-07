@@ -222,7 +222,9 @@ def deliver(url, key, payload):
         conn = http.client.HTTPSConnection(dest.hostname, dest.port, timeout=10)
         try:
             # http.client never follows redirects. Do not log headers, body, or response text.
-            conn.request("POST", endpoint, body, {"Content-Type": "application/json", "X-PBQP-Timestamp": timestamp,
+            conn.request("POST", endpoint, body, {"Content-Type": "application/json",
+                                                  "User-Agent": "PEqualBQP-Receipt/1",
+                                                  "X-PBQP-Timestamp": timestamp,
                                                   "X-PBQP-Signature": "sha256=" + signature})
             response = conn.getresponse()
             status = response.status

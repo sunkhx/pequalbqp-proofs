@@ -155,7 +155,7 @@ class Desk:
         url = self.url + '/' + route
         if query:
             url += '?' + urlencode(query)
-        req = Request(url, headers={'Accept': 'application/json'},
+        req = Request(url, headers={'Accept': 'application/json', 'User-Agent': 'PEqualBQP-CLI/1'},
                       data=None if body is None else json.dumps(body).encode('utf-8'))
         if body is not None:
             req.add_header('Content-Type', 'application/json')

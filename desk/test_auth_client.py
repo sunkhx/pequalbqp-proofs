@@ -707,6 +707,13 @@ class ClientTests(unittest.TestCase):
         self.assertIn('loopback', p.stderr)
         self.assertFalse((root / 'lean/PEqualBQP/Outside/L_fnd_2.lean').exists())
 
+    def test_desk_request_sets_explicit_user_agent(self):
+        wire = Wire([(200, {'ok': True})])
+        with patch.object(client, 'build_opener', wire.opener):
+            desk = client.Desk('https://desk.example')
+            self.assertEqual(desk.request('stats', auth=False), {'ok': True})
+        self.assertEqual(wire.calls[0].get_header('User-agent'), 'PEqualBQP-CLI/1')
+
 
 if __name__ == '__main__':
     unittest.main()
