@@ -53,7 +53,8 @@ cmd_setup() {
     fi
   done
   echo "OK: git, python3, node, lake ($(lake --version | head -1))"
-  if [ ! -f "$LEAN_DIR/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Data/Complex/Basic.olean" ]; then
+  if [ ! -f "$LEAN_DIR/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Data/Complex/Basic.olean" ] || \
+     [ ! -f "$LEAN_DIR/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Computability/TuringMachine/PostTuringMachine.olean" ]; then
     echo "Fetching prebuilt Mathlib cache for PEqualBQP.Defs + core tactics (never runs lake update)..."
     (cd "$LEAN_DIR" && lake exe cache get \
       Mathlib.Data.Complex.Basic \
@@ -62,6 +63,8 @@ cmd_setup() {
       Mathlib.LinearAlgebra.UnitaryGroup \
       Mathlib.Data.Matrix.Basic \
       Mathlib.Algebra.BigOperators.Fin \
+      Mathlib.Computability.Language \
+      Mathlib.Computability.TuringMachine.PostTuringMachine \
       Mathlib.Tactic.FinCases \
       Mathlib.Tactic.Ring \
       Mathlib.Tactic.NormNum)
