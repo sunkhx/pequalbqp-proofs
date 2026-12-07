@@ -10,7 +10,9 @@ This product includes software adapted from open-goat/pequalnp-proofs
   - tools/file-guard.py           (adapted from the plain-file rules)
   - .github/scripts/install-elan.sh (unmodified installer from upstream commit
     6d52019868cb73db250d51621306a4d66018919c)
-The PR workflow follows the base-only intake and isolated compilation in that upstream revision.
+  - .github/scripts/land-app-token.mjs (adapted zero-dependency GitHub App token minter)
+The PR workflow follows the base-only intake, isolated compilation and split-privilege landing
+architecture of open-goat/pequalnp-proofs.
 
 This project depends on Physlib (https://github.com/leanprover-community/physlib, Apache License 2.0)
 and Mathlib (https://github.com/leanprover-community/mathlib4, Apache License 2.0).

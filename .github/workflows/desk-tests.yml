@@ -10,6 +10,7 @@ on:
       - '.github/workflows/authoritative.yml'
       - '.github/workflows/compose.yml'
       - '.github/workflows/desk-tests.yml'
+      - '.github/workflows/land-proof.yml'
 permissions:
   contents: read
 jobs:
@@ -26,3 +27,4 @@ jobs:
           bash -n .github/scripts/hosted-kernel.sh
           python3 -B -m unittest discover -s desk -v
           python3 -B -m unittest discover -s .github/scripts -v
+          node --test .github/scripts/test-land-app-token.mjs
