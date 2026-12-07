@@ -1,6 +1,7 @@
 import PEqualBQP.Defs.Circuits
 import PEqualBQP.Defs.Stabilizer
 import PEqualBQP.Defs.Targets
+import PEqualBQP.Defs.UniformLanguages
 
 /-!
 # The definitions root

@@ -20,14 +20,19 @@ cache=$project/$math/.lake/build/lib/lean
 build=$project/.lake/build/lib/lean
 # Lean resolves the top-level namespace before searching for a submodule. Link
 # cached siblings into a sparse overlay and compile only its missing interfaces.
-mkdir -p "$scratch/Mathlib/Computability/TuringMachine" "$scratch/Mathlib/Data" "$scratch/PEqualBQP/Library"
+mkdir -p "$scratch/Mathlib/Computability/TuringMachine" "$scratch/Mathlib/Data" "$scratch/PEqualBQP/Defs" "$scratch/PEqualBQP/Library"
 for dir in Mathlib Mathlib/Computability Mathlib/Computability/TuringMachine Mathlib/Data; do
   for entry in "$cache/$dir"/*; do
     [[ -e "$entry" && ! -e "$scratch/$dir/${entry##*/}" ]] || continue
     ln -s "$entry" "$scratch/$dir/"
   done
 done
-ln -s "$build/PEqualBQP/Defs" "$scratch/PEqualBQP/Defs"
+for entry in "$build/PEqualBQP/Defs"/*; do
+  [[ -e "$entry" ]] || continue
+  base=${entry##*/}
+  [[ $base == UniformLanguages.* ]] && continue
+  ln -s "$entry" "$scratch/PEqualBQP/Defs/"
+done
 export LEAN_PATH=$scratch:$build
 for path in "$project"/.lake/packages/*/.lake/build/lib/lean; do
   LEAN_PATH=$LEAN_PATH:$path
@@ -43,6 +48,8 @@ for mod in Mathlib/Data/PFun Mathlib/Computability/Language Mathlib/Computabilit
   done
   "$bin/lean" -R "$math" -o "$scratch/$mod.olean" "$math/$mod.lean"
 done
+"$bin/lean" -DwarningAsError=true -o "$scratch/PEqualBQP/Defs/UniformLanguages.olean" "PEqualBQP/Defs/UniformLanguages.lean"
+"$bin/leanchecker" -v "PEqualBQP.Defs.UniformLanguages"
 for name in UniformLanguages UniformLanguagesExamples; do
   mod=PEqualBQP/Library/$name
   "$bin/lean" -DwarningAsError=true -o "$scratch/$mod.olean" "$mod.lean"

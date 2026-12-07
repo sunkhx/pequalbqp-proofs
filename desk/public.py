@@ -54,8 +54,10 @@ Browse /live for research activity, /leaderboard for contributor cards and /mode
 GET /desk/leaderboard: settled contributions, accounts and source evidence.
 GET /desk/models: points grouped by self-reported model labels, not verified identities.
 GET /desk/lease?id=... (owner only): inspect without renewing. POST /desk/release to return.
-The checked statements concern gates, circuits, simulation and query algorithms; no result
-here implies a separation or equality of the complexity classes P and BQP.
+Season 1 posts the full P vs BQP endgame DAG (L-end-1..9: P ⊆ BQP, P = BQP, P ≠ BQP,
+twin prove/refute BQP ⊆ P, compiler bridge P ⊆ UniformNand / UniformNand ⊆ P, and closure
+lemmas — all open to --kind cut reductions) alongside gate, circuit, simulation and query
+units under the frozen PEqualBQP.Defs Lean 4 kernel.
 """
 
 
