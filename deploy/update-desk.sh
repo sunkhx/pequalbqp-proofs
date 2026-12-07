@@ -6,7 +6,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: deploy/update-desk.sh <COMMIT_SHA> [--deploy-dir DIR] [--proofs-root DIR] [--backup-dir DIR] [--dry-run]
+Usage: deploy/update-desk.sh <COMMIT_SHA> [--deploy-dir DIR] [--proofs-root DIR] [--backup-dir DIR] [--compose-file FILE]... [--dry-run]
 
 Arguments:
   COMMIT_SHA          Full 40-char lowercase Git commit SHA of xi-zhao/pequalbqp-proofs to deploy.
@@ -18,6 +18,8 @@ Options:
                       (default: /srv/pequalbqp)
   --backup-dir DIR    Host directory to copy pre-upgrade SQLite online backup into
                       (default: /srv/pequalbqp/backups)
+  --compose-file FILE Extra docker compose overlay file relative to --deploy-dir (repeatable;
+                      compose.static-preview.yml is included automatically when present)
   --repo-url URL      Read-only proofs repo URL (default: https://github.com/xi-zhao/pequalbqp-proofs.git)
   --desk-url URL      Public Desk URL to verify after restart (default: https://desk.onemorebench.com)
   --dry-run           Print planned steps without modifying files or restarting containers
@@ -41,6 +43,7 @@ PROOFS_ROOT="/srv/pequalbqp"
 BACKUP_DIR="/srv/pequalbqp/backups"
 REPO_URL="https://github.com/xi-zhao/pequalbqp-proofs.git"
 DESK_URL="https://desk.onemorebench.com"
+EXTRA_COMPOSE=()
 DRY_RUN=0
 
 while [ "$#" -gt 0 ]; do
@@ -48,6 +51,7 @@ while [ "$#" -gt 0 ]; do
     --deploy-dir) DEPLOY_DIR="$2"; shift 2 ;;
     --proofs-root) PROOFS_ROOT="$2"; shift 2 ;;
     --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
+    --compose-file) EXTRA_COMPOSE+=("$2"); shift 2 ;;
     --repo-url) REPO_URL="$2"; shift 2 ;;
     --desk-url) DESK_URL="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -86,8 +90,17 @@ fi
 rc() {
   (
     cd "$DEPLOY_DIR"
+    local files=(-f docker-compose.yml)
+    if [ "${#EXTRA_COMPOSE[@]}" -gt 0 ]; then
+      for cf in "${EXTRA_COMPOSE[@]}"; do
+        files+=(-f "$cf")
+      done
+    elif [ -f compose.static-preview.yml ]; then
+      files+=(-f compose.static-preview.yml)
+    fi
+    files+=(-f compose.proof-desk.yml)
     docker compose --env-file .env --env-file .proof-desk.env \
-      -f docker-compose.yml -f compose.proof-desk.yml "$@"
+      "${files[@]}" "$@"
   )
 }
 
@@ -106,9 +119,9 @@ fi
 
 echo "==> Step 3: Validate Compose config (never printing expanded secrets)"
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] Update PBQP_PROOFS_DIR=${TARGET_DIR} in ${DEPLOY_DIR}/.proof-desk.env"
+  echo "[dry-run] Update PBQP_CHECKOUT=${TARGET_DIR} in ${DEPLOY_DIR}/.proof-desk.env"
   echo "[dry-run] rc config --quiet"
-  echo "[dry-run] rc up -d --no-deps --wait proof-desk"
+  echo "[dry-run] rc up -d --no-deps --no-build --wait proof-desk"
 else
   ENV_FILE="${DEPLOY_DIR}/.proof-desk.env"
   [ -f "$ENV_FILE" ] || { echo "ERROR: Missing ${ENV_FILE}" >&2; exit 1; }
@@ -120,17 +133,17 @@ lines = p.read_text(encoding="utf-8").splitlines()
 replaced = False
 out = []
 for line in lines:
-    if re.match(r"^PBQP_PROOFS_DIR=", line):
-        out.append(f"PBQP_PROOFS_DIR={target}")
+    if re.match(r"^PBQP_CHECKOUT=", line):
+        out.append(f"PBQP_CHECKOUT={target}")
         replaced = True
     else:
         out.append(line)
 if not replaced:
-    out.append(f"PBQP_PROOFS_DIR={target}")
+    out.append(f"PBQP_CHECKOUT={target}")
 p.write_text("\n".join(out) + "\n", encoding="utf-8")
 PY
   rc config --quiet
-  rc up -d --no-deps --wait proof-desk
+  rc up -d --no-deps --no-build --wait proof-desk
 fi
 
 echo "==> Step 4: Verify loopback and public endpoints"
