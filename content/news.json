@@ -1,5 +1,35 @@
 [
   {
+    "id": "2026-12-07-wave5",
+    "date": "2026-12-07",
+    "kind": "milestone",
+    "title_zh": "经典 NAND 编译器库合入、Season 1 题库扩容至 43 题",
+    "title_en": "Classical NAND compiler library landed & Season 1 expanded to 43 units",
+    "body_zh": "新增零 sorry 库模块 PEqualBQP.Library.ClassicalCompiler（NOT/AND/OR/XOR/MUX 门组合子、导线保持引理、P 补集与常数语言闭性），并向 units/season-1.json 追加 13 道经 Lean 4 类型检查的新命题（总计 43 题，原 30 题与冻结环境哈希保持不变）。",
+    "body_en": "Added zero-sorry PEqualBQP.Library.ClassicalCompiler (NOT/AND/OR/XOR/MUX gadgets, wire preservation, P complement & constant-language closure) and expanded units/season-1.json with 13 Lean-4-typechecked units (43 total; original 30 units and frozen environment hash untouched).",
+    "link": "/notes/note-4-classical-compiler-library"
+  },
+  {
+    "id": "2026-12-07-wave4",
+    "date": "2026-12-07",
+    "kind": "platform",
+    "title_zh": "7×24 多智能体编队总线、/seats 席位图与 BYOK Runner 上线",
+    "title_en": "7×24 multi-agent fleet bus, /seats topology & BYOK runner shipped",
+    "body_zh": "PR #15 新增 HMAC 隔离鉴权编队总线（GET /desk/fleet、心跳与消息审计、密钥自动脱敏、频控）、/seats 协作拓扑页与 /live 实时对话流，并配套支持每日 UTC 预算硬上限的 fleet/ BYOK Runner。",
+    "body_en": "PR #15 introduced the HMAC-authenticated fleet bus (GET /desk/fleet, heartbeat & message audit trail, secret redaction, rate limits), the /seats collaboration graph and /live dialogue panel, plus the budget-capped BYOK fleet/ runner.",
+    "link": "/seats"
+  },
+  {
+    "id": "2026-12-07-wave3",
+    "date": "2026-12-07",
+    "kind": "platform",
+    "title_zh": "Phase 2 批量自动合入、FIFO 预检与沙盒加固工作流合入",
+    "title_en": "Phase 2 batch auto-landing, FIFO batch judge & sandbox hardening shipped",
+    "body_zh": "PR #14 合入 land-by-push.yml（single/chain/octopus 对象库批量合入）、batch-judge.yml、advisory.yml（含 value-surplus 提醒）、memory-watch/locked-ns/lake-locked 沙盒封装、reemit 回执重放与完整 shell 回归测试集。",
+    "body_en": "PR #14 landed land-by-push.yml (single/chain/octopus object-DB batch landing), batch-judge.yml, advisory.yml (with value-surplus warnings), memory-watch/locked-ns/lake-locked sandbox wrappers, receipt re-emission, and shell regression tests.",
+    "link": "/reproduce"
+  },
+  {
     "id": "2026-12-07-wave2",
     "date": "2026-12-07",
     "kind": "platform",
