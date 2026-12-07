@@ -59,7 +59,13 @@ jobs:
             Mathlib.Tactic.FinCases \
             Mathlib.Tactic.Ring \
             Mathlib.Tactic.NormNum || true
-          bash ../.github/scripts/lake-locked.sh build PEqualBQP.Defs PEqualBQP.Library checklemma
+          LIB_TARGETS=()
+          for f in PEqualBQP/Library/*.lean; do
+            [ -f "$f" ] || continue
+            mod="${f%.lean}"
+            LIB_TARGETS+=("${mod//\//.}")
+          done
+          bash ../.github/scripts/lake-locked.sh build PEqualBQP.Defs "${LIB_TARGETS[@]}" checklemma
 
       - name: Verify built artifacts
         run: python3 -I .github/scripts/base_verify.py --require-oleans
