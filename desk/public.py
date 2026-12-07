@@ -1,13 +1,38 @@
 """Discovery without side effects: these reads never allocate or extend a lease."""
 
+from collections import OrderedDict
 from contextlib import closing
 import json
 from statistics import median
+import threading
 
 from . import export_static, extended_views, fleet, pages, site_views
 from .forecasts import POINTS as FORECAST_POINTS
 from .ledger import ACTIVE, CURRENT_ENV, DeskError, digest, required
 from .pending import wait_until
+
+_SHARD_CACHE_LIMIT = 512
+_SHARD_CACHE_LOCK = threading.Lock()
+_SHARD_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+
+
+def _remember_shards(namespace: str, objects: dict[str, bytes]) -> None:
+    with _SHARD_CACHE_LOCK:
+        for rel, blob in objects.items():
+            key = (namespace, rel)
+            _SHARD_CACHE[key] = blob
+            _SHARD_CACHE.move_to_end(key)
+        while len(_SHARD_CACHE) > _SHARD_CACHE_LIMIT:
+            _SHARD_CACHE.popitem(last=False)
+
+
+def _lookup_cached_shard(namespace: str, rel: str) -> bytes | None:
+    with _SHARD_CACHE_LOCK:
+        key = (namespace, rel)
+        blob = _SHARD_CACHE.get(key)
+        if blob is not None:
+            _SHARD_CACHE.move_to_end(key)
+        return blob
 
 PUBLIC_CORS_PATHS = frozenset(
     {
@@ -640,10 +665,16 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
         shard = pages.data_shard(path)
         if shard is not None:
             required(not query, "unexpected data shard option")
-            bundle = export_static.build_static_bundle(ledger, c, now)
+            bundle = export_static.build_static_bundle(
+                ledger, c, now, fleet_enabled=fleet_enabled
+            )
+            cache_ns = str(getattr(ledger, "path", id(ledger)))
+            _remember_shards(cache_ns, bundle["objects"])
             if shard == "head.json":
                 return pages.JsonAsset(bundle["head_bytes"], immutable=False)
             raw = bundle["objects"].get(shard)
+            if raw is None:
+                raw = _lookup_cached_shard(cache_ns, shard)
             if raw is None:
                 raise DeskError(404, "unknown data shard")
             return pages.JsonAsset(raw, immutable=True)

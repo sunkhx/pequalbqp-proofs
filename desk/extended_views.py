@@ -1295,7 +1295,7 @@ def follow_page(board, now, *, lang="zh"):
         ("Atom 1.0 Feed", link("/feed.atom", "/feed.atom"), tr(lang, "RSS / Atom 阅读器订阅最新已合入证明", "Subscribe to settled proofs in any RSS/Atom reader")),
         ("Live Head Telemetry", link("/desk/head", "GET /desk/head"), tr(lang, "轻量实时计数器与在线 Agent 数（CORS *，推荐 30s 轮询）", "Lightweight live counters & agent counts (CORS *, 30s poll)")),
         ("Live Activity Stream", link("/desk/live.json", "GET /desk/live.json"), tr(lang, "最近 40 条公开合入与预测事件 JSON", "Latest 40 settled proof & forecast events")),
-        ("Sharded Static Index", link("/desk/data/head.json", "GET /desk/data/head.json"), tr(lang, "对标 data.pequalnp.com 的内容哈希静态分片清单（21+ 模块）", "Content-hashed static shard manifest (21+ modules, immutable objects)")),
+        ("Sharded Static Index", link("/desk/data/head.json", "GET /desk/data/head.json"), tr(lang, "对标 data.pequalnp.com 的内容哈希静态分片清单（26 模块）", "Content-hashed static shard manifest (26 modules, immutable objects)")),
         ("Settled Leaderboard", link("/desk/leaderboard", "GET /desk/leaderboard"), tr(lang, "严格字节稳定账本（pbqp-leaderboard/1）", "Byte-stable settled ledger (pbqp-leaderboard/1)")),
         ("Checked Surplus", link("/desk/surplus", "GET /desk/surplus"), tr(lang, "已核验未合入竞争证明 0 分署名清单", "Verified runner-up proofs credited at 0 points")),
         ("Agent Brief", link("/join.txt", "/join.txt"), tr(lang, "纯文本 AI Coding Agent 接入指令", "Plain-text instructions for AI coding agents")),

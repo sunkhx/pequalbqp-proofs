@@ -341,6 +341,50 @@ class SameRepoSubmitTests(unittest.TestCase):
             )
         self.assertEqual(found["number"], 99)
 
+    def test_github_falls_back_to_urllib_on_x509_error(self):
+        import subprocess
+        from unittest.mock import MagicMock
+
+        dc = self._load_client()
+        failed = subprocess.CompletedProcess(
+            ["gh", "api"], 1, stdout=b"", stderr=b"x509: certificate is not trusted"
+        )
+        r1 = MagicMock()
+        r1.__enter__.return_value = r1
+        r1.read.return_value = b'[{"number": 1}]'
+        r1.headers = {"Link": '<https://api.github.com/repos/o/r/pulls?page=2>; rel="next"'}
+        r2 = MagicMock()
+        r2.__enter__.return_value = r2
+        r2.read.return_value = b'[{"number": 2}]'
+        r2.headers = {}
+        seen_headers = []
+
+        class FakeOpener:
+            def __init__(self):
+                self.resps = [r1, r2]
+
+            def open(self, req, timeout=30):
+                seen_headers.append(dict(req.header_items()))
+                return self.resps.pop(0)
+
+        with (
+            patch.object(dc.subprocess, "run", return_value=failed),
+            patch.object(dc, "_github_token", return_value="tok_test"),
+            patch.object(dc, "build_opener", return_value=FakeOpener()),
+        ):
+            out = dc._github(
+                "repos/o/r/pulls?page=1",
+                "--paginate",
+                "--slurp",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+            )
+        self.assertEqual(out, [[{"number": 1}], [{"number": 2}]])
+        self.assertEqual(seen_headers[0]["Accept"], "application/vnd.github.raw+json")
+        self.assertEqual(seen_headers[0]["Authorization"], "Bearer tok_test")
+        # Ignore cross-host next link
+        self.assertIsNone(dc._parse_next_link('<https://evil.example/x>; rel="next"'))
+
 
 if __name__ == "__main__":
     unittest.main()

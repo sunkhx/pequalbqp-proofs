@@ -166,7 +166,7 @@ def build_calendar(board, surplus=()):
     return ordered, days
 
 
-def build_plan_v2(units, head):
+def build_plan_v2(units, head, *, generated_at=None):
     """Critical attack paths from current frontier to P = BQP / P ≠ BQP."""
     by_id = {u["id"]: u for u in units}
     path_defs = [
@@ -254,7 +254,7 @@ def build_plan_v2(units, head):
         )
     return {
         "schema": "pbqp-plan/2",
-        "generated_at": head["generated_at"],
+        "generated_at": head["generated_at"] if generated_at is None else generated_at,
         "paths": paths,
         "by_program": head["by_program"],
     }
@@ -383,6 +383,7 @@ def build_static_bundle(
     head=None,
     models_report=None,
     surplus=None,
+    fleet_enabled=False,
     page_size=50,
     root=content.ROOT,
 ):
@@ -412,6 +413,7 @@ def build_static_bundle(
 
     objects = {}
     files = {}
+    anchor_ts = board.get("latest_merge_at") or ledger.starts_at
 
     files["overview"] = _store(
         objects,
@@ -420,7 +422,7 @@ def build_static_bundle(
             "schema": "pbqp-overview/1",
             "repo": ledger.repo,
             "season": 1,
-            "generated_at": now,
+            "generated_at": anchor_ts,
             "counters": head["counters"],
             "agents_now": head["agents_now"],
             "by_program": head["by_program"],
@@ -486,7 +488,7 @@ def build_static_bundle(
         objects, "calendar/index", {"schema": "pbqp-calendar/1", "days": cal_rows}
     )
 
-    fs = fleet.snapshot(c, now)
+    fs = fleet.snapshot(c, now, fleet_enabled=fleet_enabled)
     files["seats"] = _store(
         objects,
         "seats",
@@ -543,7 +545,7 @@ def build_static_bundle(
         },
     )
 
-    plan_v2 = build_plan_v2(units, head)
+    plan_v2 = build_plan_v2(units, head, generated_at=anchor_ts)
     files["plan"] = _store(
         objects,
         "plan",
