@@ -14,7 +14,7 @@ import time
 from urllib.parse import parse_qs
 from wsgiref.simple_server import make_server
 
-from . import attribution, auth, forecasts, public
+from . import attribution, auth, fleet, forecasts, public
 from .ledger import DeskError, Ledger, PREFIX, required
 from . import frozen
 
@@ -102,17 +102,20 @@ def _is_html_path(path):
 
 
 class Application:
-    def __init__(self, ledger, client_id, key, clock=time.time):
+    def __init__(self, ledger, client_id, key, clock=time.time, *, fleet_key=None):
         if not client_id or len(key) < 32:
             raise ValueError(
                 "configure a GitHub OAuth client ID and a receipt secret of at least 32 bytes"
             )
+        if fleet_key is not None and len(fleet_key) < 32:
+            raise ValueError("PBQP_FLEET_KEY must be at least 32 bytes when configured")
         self.ledger, self.client_id, self.key, self.clock = (
             ledger,
             client_id,
             key,
             clock,
         )
+        self.fleet_key = fleet_key
 
     def route(self, env):
         path, method = env["PATH_INFO"], env["REQUEST_METHOD"]
@@ -123,6 +126,8 @@ class Application:
             "/desk/profile": "POST",
             "/desk/lease": "GET",
             "/desk/receipts": "POST",
+            "/desk/fleet/heartbeat": "POST",
+            "/desk/fleet/message": "POST",
             **public.ROUTES,
             "/desk/login/start": "POST",
             "/desk/login/finish": "POST",
@@ -160,9 +165,28 @@ class Application:
                 lang = chosen
                 env["_pbqp_set_lang"] = chosen
             return public.public_read(
-                self.ledger, path, args, int(self.clock()), lang=lang
+                self.ledger,
+                path,
+                args,
+                int(self.clock()),
+                lang=lang,
+                fleet_enabled=self.fleet_key is not None,
             )
         raw = post_body(env) if method == "POST" else None
+        if path in ("/desk/fleet/heartbeat", "/desk/fleet/message"):
+            if self.fleet_key is None:
+                raise DeskError(503, "fleet bus is not enabled on this desk")
+            now = int(self.clock())
+            signed(raw, env, self.fleet_key, now)
+            payload = fields(raw)
+            with self.ledger.tx() as c:
+                if path == "/desk/fleet/heartbeat":
+                    res = fleet.record_heartbeat(c, payload, now)
+                else:
+                    res = fleet.record_message(c, payload, now)
+            if not res.get("ok", True):
+                raise DeskError(res["status"], res["error"])
+            return res
         if path == "/desk/receipts":
             signed(raw, env, self.key, int(self.clock()))
             event = fields(raw)
@@ -376,6 +400,12 @@ def configured():
         git("ls-tree", "-rz", "--name-only", rev, "--", PREFIX).decode().split("\0")
     )
     repo = os.environ.get("PBQP_DESK_REPO", "xi-zhao/pequalbqp-proofs")
+    raw_fleet = os.environ.get("PBQP_FLEET_KEY", "").strip()
+    fleet_key = (
+        (bytes.fromhex(raw_fleet) if re.fullmatch(r"[0-9a-fA-F]{64}", raw_fleet) else raw_fleet.encode())
+        if raw_fleet
+        else None
+    )
     return Application(
         # The advertised PR target is metadata. Actions verifies the repository's default branch.
         Ledger(
@@ -388,6 +418,7 @@ def configured():
         ),
         os.environ["PBQP_GITHUB_CLIENT_ID"],
         os.environ["PBQP_DESK_RECEIPT_KEY"].encode(),
+        fleet_key=fleet_key,
     )
 
 

@@ -366,6 +366,7 @@ def _footer_html(repo, lang="zh"):
         f'<li><a href="/atlas">{escape(tr(lang, "复杂度图谱", "Complexity atlas"))}</a></li>'
         f'<li><a href="/vocabulary">{escape(tr(lang, "Lean 4 词汇表", "Vocabulary"))}</a></li>'
         f'<li><a href="/live">{escape(tr(lang, "实时研究动态", "Live activity"))}</a></li>'
+        f'<li><a href="/seats">{escape(tr(lang, "AI 舰队席位", "Fleet seats"))}</a></li>'
         f'<li><a href="/feed">{escape(tr(lang, "全量事件流水", "Event feed"))}</a></li>'
         f'<li><a href="/calendar">{escape(tr(lang, "攻关日历", "Activity calendar"))}</a></li>'
         f'<li><a href="/desk">{escape(tr(lang, "可领命题任务台", "Claimable desk"))}</a></li>'
@@ -398,6 +399,7 @@ def _footer_html(repo, lang="zh"):
         '<ul class="footer-links">'
         '<li><a href="/desk/head">GET /desk/head</a></li>'
         '<li><a href="/desk/live.json">GET /desk/live.json</a></li>'
+        '<li><a href="/desk/fleet">GET /desk/fleet</a></li>'
         '<li><a href="/desk/data/head.json">GET /desk/data/head.json</a></li>'
         '<li><a href="/desk/leaderboard">GET /desk/leaderboard</a></li>'
         '<li><a href="/desk/surplus">GET /desk/surplus</a></li>'
@@ -843,9 +845,11 @@ def forecast_histogram_panel(board, *, lang="zh"):
     )
 
 
-def live_page(board, units, now, refresh, *, head=None, lang="zh"):
+def live_page(board, units, now, refresh, *, head=None, fleet_snap=None, lang="zh"):
     counts = Counter(u["status"] for u in units)
     active_accounts = (head or {}).get("agents_now", {}).get("active_accounts", 0)
+    active_fleet = (fleet_snap or {}).get("agents_now_fleet", 0)
+    active_total = active_accounts + active_fleet
     active_leases = (head or {}).get("agents_now", {}).get("active_leases", 0)
     last_hour = (head or {}).get("counters", {}).get("checked_last_hour", 0)
     last_24h = (head or {}).get("counters", {}).get("checked_last_24h", 0)
@@ -871,9 +875,13 @@ def live_page(board, units, now, refresh, *, head=None, lang="zh"):
         [
             (
                 tr(lang, "在线攻关 Agent", "Online Agents"),
-                f'<span class="live-pulse-dot" aria-hidden="true"></span>'
-                f'<span data-live="agents_now">{active_accounts}</span>',
-                tr(lang, f"活跃 Lease: {active_leases}", f"Active leases: {active_leases}"),
+                '<span class="live-pulse-dot" aria-hidden="true"></span>'
+                f'<span data-live="agents_now">{active_total}</span>',
+                tr(
+                    lang,
+                    f"外部 {active_accounts} · 舰队 {active_fleet} · Lease {active_leases}",
+                    f"Public {active_accounts} · Fleet {active_fleet} · Leases {active_leases}",
+                ),
                 "is-blue",
             ),
             (
@@ -930,9 +938,49 @@ def live_page(board, units, now, refresh, *, head=None, lang="zh"):
         "/desk/leaderboard",
         tr(lang, "完整账本 JSON", "Full ledger JSON"),
     )
+    fleet_msgs = (fleet_snap or {}).get("messages") or []
+    fleet_panel_html = ""
+    if fleet_msgs:
+        f_rows = [
+            (
+                timestamp(m["at"]),
+                f'<span class="font-mono-data" style="font-weight:700">{escape(m["from"])} → {escape(m["to"])}</span>',
+                f'<span class="badge">{escape(m["kind"])}</span>',
+                link("/units/" + quote(m["unit_id"], safe=""), m["unit_id"]) if m.get("unit_id") else "—",
+                escape(m["text"]),
+            )
+            for m in fleet_msgs[:12]
+        ]
+        fleet_panel_html = panel(
+            tr(lang, f"多 Agent 协作消息流（今日 {(fleet_snap or {}).get('messages_today', 0)} 条）", f"Multi-agent fleet dialogue ({(fleet_snap or {}).get('messages_today', 0)} today)"),
+            table(
+                tr(lang, "舰队消息流", "Fleet messages"),
+                (tr(lang, "时间", "At"), tr(lang, "席位", "Route"), tr(lang, "类型", "Kind"), tr(lang, "命题", "Unit"), tr(lang, "内容", "Message")),
+                f_rows,
+                "",
+            ),
+            "/seats",
+            tr(lang, "查看席位拓扑", "Open /seats"),
+        )
+    else:
+        fleet_panel_html = panel(
+            tr(lang, "多 Agent 协作消息流（0 自营席位活跃）", "Multi-agent fleet dialogue (0 fleet seats active)"),
+            '<p class="empty">'
+            + escape(
+                tr(
+                    lang,
+                    "当前暂无自营 BYOK 舰队席位发帖（已如实显示 0）。部署 fleet/runner.py 并配置 PBQP_FLEET_KEY 后，席位心跳与协作讨论会实时出现在此处及 /seats。",
+                    "No self-hosted BYOK fleet seats are posting right now (honest 0). Run fleet/runner.py with PBQP_FLEET_KEY to stream live seat heartbeats and inter-agent dialogue here and on /seats.",
+                )
+            )
+            + "</p>",
+            "/seats",
+            tr(lang, "查看 /seats 拓扑", "Open /seats"),
+        )
     actions = (
         f'<a class="btn btn-primary" href="/desk">{escape(tr(lang, "筛选任务台", "Filter desk"))}{SLASH_WHITE_SVG}</a>'
-        f'<a class="btn" href="/#map">{escape(tr(lang, "攻关 DAG", "Attack DAG"))}</a>'
+        f'<a class="btn" href="/seats">{escape(tr(lang, "舰队席位", "Seats"))}</a>'
+        f'<a class="btn" href="/map">{escape(tr(lang, "攻关 DAG", "Attack DAG"))}</a>'
     )
     return page(
         tr(lang, "研究动态", "Live activity"),
@@ -944,6 +992,7 @@ def live_page(board, units, now, refresh, *, head=None, lang="zh"):
         ),
         tools
         + f'<section class="panel">{kpi}</section>'
+        + fleet_panel_html
         + history
         + compositions_panel(board, lang=lang)
         + panel(

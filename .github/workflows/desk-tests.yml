@@ -12,6 +12,7 @@ on:
       - 'notes/**'
       - 'methods/**'
       - 'reemit/**'
+      - 'fleet/**'
       - 'tests/**'
 permissions:
   contents: read

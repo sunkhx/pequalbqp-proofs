@@ -4,7 +4,7 @@ from contextlib import closing
 import json
 from statistics import median
 
-from . import export_static, extended_views, pages, site_views
+from . import export_static, extended_views, fleet, pages, site_views
 from .forecasts import POINTS as FORECAST_POINTS
 from .ledger import ACTIVE, CURRENT_ENV, DeskError, digest, required
 from .pending import wait_until
@@ -21,6 +21,7 @@ PUBLIC_CORS_PATHS = frozenset(
         "/desk/stats",
         "/desk/head",
         "/desk/live.json",
+        "/desk/fleet",
         "/desk/data/head.json",
         "/desk/leaderboard",
         "/desk/surplus",
@@ -32,6 +33,7 @@ HTML_STATIC_PATHS = frozenset(
     {
         "/",
         "/live",
+        "/seats",
         "/desk",
         "/board",
         "/map",
@@ -298,9 +300,13 @@ def _surplus_proofs(ledger, c, board, unit_id=None):
     return sorted(by_pr.values(), key=lambda r: (-r["accepted_at"], r["pr"]))
 
 
-def _head_snapshot(ledger, c, board, units, study, models_report, now, *, surplus=None):
+def _head_snapshot(
+    ledger, c, board, units, study, models_report, now, *, surplus=None, fleet_snap=None
+):
     active_leases, active_accounts = _active_agent_counts(ledger, c, now)
     surplus_rows = _surplus_proofs(ledger, c, board) if surplus is None else surplus
+    fs = fleet.snapshot(c, now) if fleet_snap is None else fleet_snap
+    fleet_active = fs["agents_now_fleet"]
     by_status = {
         s: sum(u["status"] == s for u in units)
         for s in ("open", "leased", "pr_pending", "landed")
@@ -368,13 +374,20 @@ def _head_snapshot(ledger, c, board, units, study, models_report, now, *, surplu
             "contributors": len(board["contributors"]),
             "models": len(models_report["models"]),
             "open_points_pool": open_pool,
+            "messages_today": fs["messages_today"],
         },
         "agents_now": {
             "active_accounts": active_accounts,
+            "fleet_seats": fleet_active,
+            "public_accounts": active_accounts,
+            "total": active_accounts + fleet_active,
             "active_leases": active_leases,
             "pr_pending": by_status["pr_pending"],
             "window_s": 1200,
         },
+        "agents_now_fleet": fleet_active,
+        "agents_now_public": active_accounts,
+        "agents_now_total": active_accounts + fleet_active,
         "by_program": by_program,
         "forecast": _forecast_summary(board),
         "latest_merge_at": board["latest_merge_at"],
@@ -382,9 +395,11 @@ def _head_snapshot(ledger, c, board, units, study, models_report, now, *, surplu
     }
 
 
-def _live_snapshot(ledger, c, board, units, now):
-    """Recent settled public activity only; never exposes pending actor/head/lease data."""
+def _live_snapshot(ledger, c, board, units, now, *, fleet_enabled=False):
+    """Recent settled public activity + sanitized fleet bus telemetry."""
     active_leases, active_accounts = _active_agent_counts(ledger, c, now)
+    fs = fleet.snapshot(c, now, fleet_enabled=fleet_enabled)
+    fleet_active = fs["agents_now_fleet"]
     contribs = board["contributions"]
     events = []
     for row in contribs[:40]:
@@ -408,11 +423,27 @@ def _live_snapshot(ledger, c, board, units, now):
         "at": now,
         "at_iso": pages.iso_utc(now),
         "window_minutes": 60,
-        "agents_now_total": active_accounts,
+        "agents_now_fleet": fleet_active,
+        "agents_now_public": active_accounts,
+        "agents_now_total": active_accounts + fleet_active,
         "active_leases": active_leases,
         "pr_pending_count": sum(u["status"] == "pr_pending" for u in units),
         "checked_last_hour": sum(1 for r in contribs if r["merged_at"] > now - 3600),
         "checked_last_24h": sum(1 for r in contribs if r["merged_at"] > now - 86400),
+        "fleet_enabled": fs["fleet_enabled"],
+        "resting": fs["resting"],
+        "resting_by": fs["resting_by"],
+        "resting_roles": fs["resting_roles"],
+        "seats": fs["seats"],
+        "sub_leads": fs["sub_leads"],
+        "planned_work": fs["planned_work"],
+        "messages": fs["messages"],
+        "message_rows_in_window": fs["message_rows_in_window"],
+        "messages_today": fs["messages_today"],
+        "dropped_last_hour": fs["dropped_last_hour"],
+        "talkers": fs["talkers"],
+        "edges": fs["edges"],
+        "bylines": fs["bylines"],
         "events": events[:40],
     }
 
@@ -438,7 +469,7 @@ def _enrich_unit_row(ledger, c, row):
     return enriched
 
 
-def public_read(ledger, path, query, now, *, lang="zh"):
+def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
     if path == pages.FONT_PATH:
         return pages.FONT
     if path == pages.JS_PATH:
@@ -509,17 +540,26 @@ def public_read(ledger, path, query, now, *, lang="zh"):
                 "units": units,
             }
 
-        if path in ("/desk/head", "/desk/live.json", "/feed.atom"):
+        if path in ("/desk/head", "/desk/live.json", "/desk/fleet", "/feed.atom"):
             required(not query, "unexpected query option")
+            if path == "/desk/fleet":
+                return fleet.snapshot(c, now, fleet_enabled=fleet_enabled)
             study = ledger.study(c)
             units = _catalog_units(ledger, c, study, now)
             board = ledger.leaderboard(c)
             if path == "/desk/head":
                 return _head_snapshot(
-                    ledger, c, board, units, study, _models_report(ledger, board), now
+                    ledger,
+                    c,
+                    board,
+                    units,
+                    study,
+                    _models_report(ledger, board),
+                    now,
+                    fleet_snap=fleet.snapshot(c, now, fleet_enabled=fleet_enabled),
                 )
             if path == "/desk/live.json":
-                return _live_snapshot(ledger, c, board, units, now)
+                return _live_snapshot(ledger, c, board, units, now, fleet_enabled=fleet_enabled)
             return site_views.atom_feed(board, now)
 
         if path == "/desk/surplus":
@@ -582,10 +622,20 @@ def public_read(ledger, path, query, now, *, lang="zh"):
             study = ledger.study(c)
             units = _catalog_units(ledger, c, study, now)
             board = ledger.leaderboard(c)
+            fs = fleet.snapshot(c, now, fleet_enabled=fleet_enabled)
             head = _head_snapshot(
-                ledger, c, board, units, study, _models_report(ledger, board), now
+                ledger, c, board, units, study, _models_report(ledger, board), now, fleet_snap=fs
             )
-            return pages.live_page(board, units, now, refresh, head=head, lang=lang)
+            return pages.live_page(board, units, now, refresh, head=head, fleet_snap=fs, lang=lang)
+
+        if path == "/seats":
+            required(not query, "unexpected seats option")
+            board = ledger.leaderboard(c)
+            fs = fleet.snapshot(c, now, fleet_enabled=fleet_enabled)
+            active_leases, active_accounts = _active_agent_counts(ledger, c, now)
+            return extended_views.seats_page(
+                board, fs, active_accounts, active_leases, now, lang=lang
+            )
 
         shard = pages.data_shard(path)
         if shard is not None:

@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 import time
 
-from . import content, pages
+from . import content, fleet, pages
 from .ledger import Ledger
 
 SHARD_PATH_RE = re.compile(
@@ -486,16 +486,25 @@ def build_static_bundle(
         objects, "calendar/index", {"schema": "pbqp-calendar/1", "days": cal_rows}
     )
 
+    fs = fleet.snapshot(c, now)
     files["seats"] = _store(
         objects,
         "seats",
         {
             "schema": "pbqp-seats/1",
-            "fleet_enabled": False,
-            "agents_now_fleet": 0,
+            "fleet_enabled": fs["fleet_enabled"],
+            "agents_now_fleet": fs["agents_now_fleet"],
             "agents_now_public": head["agents_now"]["active_accounts"],
-            "agents_now_total": head["agents_now"]["active_accounts"],
-            "seats": [],
+            "agents_now_total": head["agents_now"]["active_accounts"] + fs["agents_now_fleet"],
+            "resting": fs["resting"],
+            "resting_roles": fs["resting_roles"],
+            "sub_leads": fs["sub_leads"],
+            "planned_work": fs["planned_work"],
+            "seats": fs["seats"],
+            "edges": fs["edges"],
+            "talkers": fs["talkers"],
+            "messages_today": fs["messages_today"],
+            "dropped_last_hour": fs["dropped_last_hour"],
         },
     )
     files["sponsors"] = _store(objects, "sponsors", sponsors)
@@ -668,9 +677,9 @@ def build_static_bundle(
             "vocabulary_count": len(vocab),
             "papers_count": len(notes),
         },
-        "agents_now_fleet": 0,
+        "agents_now_fleet": fs["agents_now_fleet"],
         "agents_now_public": head["agents_now"]["active_accounts"],
-        "agents_now_total": head["agents_now"]["active_accounts"],
+        "agents_now_total": head["agents_now"]["active_accounts"] + fs["agents_now_fleet"],
         "agents_now_window_s": head["agents_now"]["window_s"],
         "outside": {
             "count": len(contribs_list),
