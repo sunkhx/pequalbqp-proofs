@@ -24,7 +24,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def pick_unit_for_seat(units, seat):
-    """Select the highest-priority open unit matching a seat's role and track filter."""
+    """Select the preferred or highest-priority open unit matching a seat's role and track filter."""
+    preferred = seat.get("unit_id")
+    if preferred:
+        for u in units:
+            if u.get("id") == preferred and u.get("status") == "open":
+                return u
     tracks = set(seat.get("tracks") or ())
     role = seat.get("role", "prover")
     candidates = []
@@ -40,6 +45,16 @@ def pick_unit_for_seat(units, seat):
         candidates.append(u)
     candidates.sort(key=lambda u: (-int(u.get("price", 0)), u["id"]))
     return candidates[0] if candidates else None
+
+
+def _compact_excerpt(text, limit=340):
+    """Collapse whitespace/markdown fences into a concise single-line research summary."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("```")]
+    joined = " ".join(lines)
+    joined = " ".join(joined.split())
+    if len(joined) <= limit:
+        return joined
+    return joined[: limit - 1].rstrip() + "…"
 
 
 def call_provider(seat, prompt):
@@ -165,6 +180,7 @@ def run_cycle(config, *, ledger, client=None, units=None, dry_run=True, auto_sub
             summary.append({"seat_id": sid, "action": "budget_paused", "unit": uid, "reason": str(exc)})
             continue
 
+        ttl_s = max(60, min(1800, int(seat.get("ttl_s", 1200))))
         if client:
             client.heartbeat(
                 sid,
@@ -175,23 +191,49 @@ def run_cycle(config, *, ledger, client=None, units=None, dry_run=True, auto_sub
                 sub_lead=bool(seat.get("sub_lead")),
                 current_unit=uid,
                 planned_work=plan_note,
+                ttl_s=ttl_s,
             )
-            client.message(sid, "all", f"Starting {role} pass on {uid}.", kind="plan", unit_id=uid)
+            client.message(
+                sid,
+                seat.get("plan_to", "all"),
+                f"Starting {role} pass on {uid} ({target.get('program')}/{target.get('kind')}, {target.get('price', 0)} pts).",
+                kind="plan",
+                unit_id=uid,
+            )
 
         prompt = (
-            f"Draft a zero-sorry Lean 4 proof outline for unit {uid} "
-            f"(imports: {', '.join(target.get('imports', ['PEqualBQP.Defs']))}):\n"
-            f"{target.get('statement', '')}\n"
+            f"You are the {role} seat ({sid}) on the PEqualBQP Lean 4 proof desk. "
+            f"Write a concise, plain-text 2-sentence Lean 4 proof strategy (no markdown headers, "
+            f"no code fences, under 300 characters) for open unit {uid} "
+            f"(kind={target.get('kind')}, imports: {', '.join(target.get('imports', ['PEqualBQP.Defs']))}):\n"
+            f"Statement: {target.get('statement', '')}\n"
+            f"Context: {target.get('context', '')}\n"
         )
         reply = call_provider(seat, prompt)
         usage = ledger.record(reply["input_tokens"], reply["output_tokens"])
+        excerpt = _compact_excerpt(reply.get("text", ""), limit=340)
+        msg_to = seat.get("report_to") or ("reviewer-1" if sid != "reviewer-1" else "all")
+        msg_kind = seat.get("report_kind") or (
+            "counterexample" if role == "refuter" else "review" if role == "reviewer" else "lemma" if role == "reducer" else "progress"
+        )
         if client:
-            client.message(
+            body = (
+                f"[{uid}] {excerpt}"
+                if excerpt
+                else f"Completed {role} pass for {uid} ({reply['output_tokens']} out tok; daily spend ${usage['usd']:.3f})."
+            )
+            client.message(sid, msg_to, body, kind=msg_kind, unit_id=uid)
+            client.heartbeat(
                 sid,
-                "reviewer-1" if sid != "reviewer-1" else "all",
-                f"Completed {role} draft for {uid} ({reply['output_tokens']} out tok; daily spend ${usage['usd']:.3f}).",
-                kind="progress",
-                unit_id=uid,
+                name=seat.get("name"),
+                role=role,
+                model=model,
+                status="active",
+                sub_lead=bool(seat.get("sub_lead")),
+                current_unit=uid,
+                planned_work=plan_note,
+                note=(excerpt[:220] if excerpt else None),
+                ttl_s=ttl_s,
             )
         summary.append({
             "seat_id": sid,
@@ -199,6 +241,7 @@ def run_cycle(config, *, ledger, client=None, units=None, dry_run=True, auto_sub
             "unit": uid,
             "auto_submit": bool(auto_submit),
             "daily_usd": usage["usd"],
+            "excerpt": excerpt[:120],
         })
     return summary
 
