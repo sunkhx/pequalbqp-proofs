@@ -7,11 +7,16 @@ import time
 import urllib.request
 
 
+USER_AGENT = "pbqp-fleet/1"
+
+
 def sign_headers(key_bytes, body_bytes, *, now=None):
     stamp = str(int(time.time() if now is None else now))
     sig = hmac.new(key_bytes, stamp.encode() + b"." + body_bytes, sha256).hexdigest()
     return {
         "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
         "X-PBQP-Timestamp": stamp,
         "X-PBQP-Signature": f"sha256={sig}",
     }
@@ -32,7 +37,10 @@ class FleetDeskClient:
 
     def get_board(self, program=None):
         qs = f"?program={program}" if program else ""
-        req = urllib.request.Request(f"{self.base}/desk/board{qs}", headers={"Accept": "application/json"})
+        req = urllib.request.Request(
+            f"{self.base}/desk/board{qs}",
+            headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+        )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 

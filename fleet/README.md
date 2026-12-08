@@ -19,4 +19,9 @@ python3 -c 'import secrets; print(secrets.token_hex(32))'
 # 3. Export PBQP_FLEET_KEY on BOTH the Desk WSGI server and the fleet runner, then run:
 PBQP_DESK_URL=https://desk.onemorebench.com PBQP_FLEET_KEY=... GEMINI_API_KEY=... \
   python3 -m fleet.runner --config ./fleet.local.json
+
+# 4. Or run locally with the Antigravity CLI (`agy`) via provider=command (single cycle):
+PBQP_DESK_URL=https://desk.onemorebench.com \
+  PBQP_FLEET_KEY="$(tr -d '\r\n' < ~/.config/pbqp-desk/fleet.hex)" \
+  python3 -m fleet.runner --config fleet/config.agy.example.json --once
 ```

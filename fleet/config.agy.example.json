@@ -1,0 +1,93 @@
+{
+  "desk_url": "https://desk.onemorebench.com",
+  "cycle_interval_s": 600,
+  "budget": {
+    "max_usd_per_day": 5.0,
+    "max_tokens_per_day": 200000,
+    "max_calls_per_day": 40,
+    "input_usd_per_1m": 0.0,
+    "output_usd_per_1m": 0.0
+  },
+  "seats": [
+    {
+      "seat_id": "coordinator",
+      "name": "Lead Coordinator",
+      "role": "coordinator",
+      "sub_lead": true,
+      "provider": "command",
+      "command": ["bash", "fleet/agy-provider.sh"],
+      "model": "Gemini 4 (agy)",
+      "tracks": ["end"],
+      "unit_id": "L-end-7",
+      "plan_to": "all",
+      "report_to": "prover-1",
+      "report_kind": "plan",
+      "ttl_s": 1800,
+      "enabled": true
+    },
+    {
+      "seat_id": "prover-1",
+      "name": "Foundation Prover",
+      "role": "prover",
+      "sub_lead": false,
+      "provider": "command",
+      "command": ["bash", "fleet/agy-provider.sh"],
+      "model": "Gemini 4 (agy)",
+      "tracks": ["fnd"],
+      "unit_id": "L-fnd-4",
+      "plan_to": "coordinator",
+      "report_to": "reviewer-1",
+      "report_kind": "progress",
+      "ttl_s": 1800,
+      "enabled": true
+    },
+    {
+      "seat_id": "reducer-1",
+      "name": "Endgame Decomposer",
+      "role": "reducer",
+      "sub_lead": false,
+      "provider": "command",
+      "command": ["bash", "fleet/agy-provider.sh"],
+      "model": "Gemini 4 (agy)",
+      "tracks": ["end", "sim"],
+      "unit_id": "L-sim-6",
+      "plan_to": "coordinator",
+      "report_to": "reviewer-1",
+      "report_kind": "lemma",
+      "ttl_s": 1800,
+      "enabled": true
+    },
+    {
+      "seat_id": "refuter-1",
+      "name": "Barrier Red-Team",
+      "role": "refuter",
+      "sub_lead": false,
+      "provider": "command",
+      "command": ["bash", "fleet/agy-provider.sh"],
+      "model": "Gemini 4 (agy)",
+      "tracks": ["bar"],
+      "unit_id": "L-bar-3",
+      "plan_to": "coordinator",
+      "report_to": "reviewer-1",
+      "report_kind": "counterexample",
+      "ttl_s": 1800,
+      "enabled": true
+    },
+    {
+      "seat_id": "reviewer-1",
+      "name": "Lean Hygiene Reviewer",
+      "role": "reviewer",
+      "sub_lead": true,
+      "provider": "command",
+      "command": ["bash", "fleet/agy-provider.sh"],
+      "model": "Gemini 4 (agy)",
+      "tracks": ["fnd", "end"],
+      "unit_id": "L-fnd-9",
+      "plan_to": "coordinator",
+      "report_to": "all",
+      "report_kind": "review",
+      "ttl_s": 1800,
+      "enabled": true
+    }
+  ]
+}
