@@ -19,7 +19,7 @@ Options:
   --backup-dir DIR    Host directory to copy pre-upgrade SQLite online backup into
                       (default: /srv/pequalbqp/backups)
   --compose-file FILE Extra docker compose overlay file relative to --deploy-dir (repeatable;
-                      compose.static-preview.yml is included automatically when present)
+                      compose.static-preview.yml and compose.fleet-key.yml are included automatically when present)
   --repo-url URL      Read-only proofs repo URL (default: https://github.com/xi-zhao/pequalbqp-proofs.git)
   --desk-url URL      Public Desk URL to verify after restart (default: https://desk.onemorebench.com)
   --dry-run           Print planned steps without modifying files or restarting containers
@@ -92,13 +92,19 @@ rc() {
     cd "$DEPLOY_DIR"
     local files=(-f docker-compose.yml)
     if [ "${#EXTRA_COMPOSE[@]}" -gt 0 ]; then
+      files+=(-f compose.proof-desk.yml)
       for cf in "${EXTRA_COMPOSE[@]}"; do
         files+=(-f "$cf")
       done
-    elif [ -f compose.static-preview.yml ]; then
-      files+=(-f compose.static-preview.yml)
+    else
+      if [ -f compose.static-preview.yml ]; then
+        files+=(-f compose.static-preview.yml)
+      fi
+      files+=(-f compose.proof-desk.yml)
+      if [ -f compose.fleet-key.yml ]; then
+        files+=(-f compose.fleet-key.yml)
+      fi
     fi
-    files+=(-f compose.proof-desk.yml)
     docker compose --env-file .env --env-file .proof-desk.env \
       "${files[@]}" "$@"
   )

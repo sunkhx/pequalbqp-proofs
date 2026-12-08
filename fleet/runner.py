@@ -171,16 +171,28 @@ def run_cycle(config, *, ledger, client=None, units=None, dry_run=True, auto_sub
         if dry_run:
             summary.append({"seat_id": sid, "action": "dry_run_plan", "unit": uid, "role": role, "model": model})
             continue
+        ttl_s = max(60, min(1800, int(seat.get("ttl_s", 1200))))
         try:
             ledger.check_allowed(estimated_input_tokens=2000, estimated_output_tokens=2000)
         except BudgetExceededError as exc:
+            notified = ledger.mark_rested(sid) if client else False
             if client:
-                client.heartbeat(sid, name=seat.get("name"), role=role, model=model, status="resting", note=str(exc))
-                client.message(sid, "coordinator", f"Resting: {exc}", kind="note", unit_id=uid)
-            summary.append({"seat_id": sid, "action": "budget_paused", "unit": uid, "reason": str(exc)})
+                client.heartbeat(
+                    sid,
+                    name=seat.get("name"),
+                    role=role,
+                    model=model,
+                    status="resting",
+                    sub_lead=bool(seat.get("sub_lead")),
+                    current_unit=uid,
+                    note=str(exc),
+                    ttl_s=ttl_s,
+                )
+                if notified:
+                    client.message(sid, "coordinator", f"Resting: {exc}", kind="note", unit_id=uid)
+            summary.append({"seat_id": sid, "action": "budget_paused", "unit": uid, "reason": str(exc), "notified": notified})
             continue
 
-        ttl_s = max(60, min(1800, int(seat.get("ttl_s", 1200))))
         if client:
             client.heartbeat(
                 sid,

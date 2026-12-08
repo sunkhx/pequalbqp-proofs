@@ -48,6 +48,7 @@ class BudgetLedger:
             "input_tokens": 0,
             "output_tokens": 0,
             "usd": 0.0,
+            "rested_seats": [],
         }
 
     def _save(self, data):
@@ -93,3 +94,14 @@ class BudgetLedger:
         cur["usd"] = round(cur["usd"] + self.estimate_usd(input_tokens, output_tokens), 6)
         self._save(cur)
         return cur
+
+    def mark_rested(self, seat_id):
+        """Return True the first time `seat_id` reports resting on the current UTC day."""
+        cur = self.load()
+        rested = list(cur.get("rested_seats") or [])
+        if seat_id in rested:
+            return False
+        rested.append(seat_id)
+        cur["rested_seats"] = rested
+        self._save(cur)
+        return True
