@@ -234,6 +234,40 @@ class FleetRunnerAndBudgetTests(unittest.TestCase):
         )
         self.assertEqual(picked["id"], "L-bar-1")
 
+    def test_resting_message_sent_once_per_utc_day(self):
+        class FakeClient:
+            def __init__(self):
+                self.heartbeats = []
+                self.messages = []
+
+            def heartbeat(self, seat_id, **kw):
+                self.heartbeats.append((seat_id, kw.get("status")))
+
+            def message(self, from_seat, to_seat, text, **kw):
+                self.messages.append((from_seat, to_seat, text))
+
+        t = [1_796_688_000]
+        cfg = {
+            "seats": [
+                {"seat_id": "prover-1", "role": "prover", "provider": "none", "model": "m", "tracks": ["fnd"], "enabled": True}
+            ]
+        }
+        units = [{"id": "L-fnd-4", "program": "fnd", "kind": "prove", "status": "open", "price": 15, "statement": "True"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            bl = BudgetLedger(Path(tmp) / "budget.json", max_calls_per_day=0, clock=lambda: t[0])
+            cli = FakeClient()
+            out1 = run_cycle(cfg, ledger=bl, client=cli, units=units, dry_run=False)
+            out2 = run_cycle(cfg, ledger=bl, client=cli, units=units, dry_run=False)
+            self.assertTrue(out1[0]["notified"])
+            self.assertFalse(out2[0]["notified"])
+            self.assertEqual(len(cli.heartbeats), 2)
+            self.assertEqual(len(cli.messages), 1)
+            # Next UTC day -> allowed to emit one resting notification again
+            t[0] += 86400
+            out3 = run_cycle(cfg, ledger=bl, client=cli, units=units, dry_run=False)
+            self.assertTrue(out3[0]["notified"])
+            self.assertEqual(len(cli.messages), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
