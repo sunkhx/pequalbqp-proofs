@@ -2,7 +2,8 @@
 
 from collections import Counter
 from datetime import datetime, timezone
-from html import escape
+from html import escape, unescape
+import os
 from pathlib import Path
 import re
 from urllib.parse import quote
@@ -40,6 +41,10 @@ class SvgAsset(str):
     """Static SVG brand asset."""
 
 
+class PngAsset(bytes):
+    """Static PNG brand asset."""
+
+
 class ShellAsset(str):
     """Static POSIX shell installer script."""
 
@@ -71,6 +76,17 @@ FAVICON_ASSET = SvgAsset(
     '<line x1="7" y1="25" x2="25" y2="7" stroke="#FFFFFF" stroke-width="5" stroke-linecap="square"/>'
     "</svg>"
 )
+OG_IMAGE_PATH = "/desk/og-card.png"
+OG_IMAGE_ASSET = PngAsset(Path(__file__).with_name("og-card.png").read_bytes())
+DEFAULT_PUBLIC_ORIGIN = "https://desk.onemorebench.com"
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _plain_text(value):
+    if not value:
+        return ""
+    cleaned = _HTML_TAG_RE.sub(" ", unescape(str(value)))
+    return " ".join(cleaned.split())
 FONT_PATH = "/desk/fonts/chakra-petch-bold-latin.woff2"
 FONT = (Path(__file__).parent / "fonts" / FONT_PATH.rsplit("/", 1)[1]).read_bytes()
 
@@ -463,11 +479,44 @@ def page(
     skip_txt = tr(lang, "跳到正文", "Skip to content")
     nav_aria = tr(lang, "主要导航", "Primary navigation")
     grid_lbl = tr(lang, "网格 ON", "Grid ON")
+    full_title = f"{title} · PEqualBQP Desk"
+    default_desc = tr(
+        lang,
+        "面向人类与 AI Agent 的 Lean 4 P = BQP 开放证明研究台，Physlib + Mathlib 锁定内核，自动化 CI 核验与公开积分账本。",
+        "Machine-checked Lean 4 proof desk for P vs BQP with pinned Physlib/Mathlib kernel, automated CI verification, and a public ledger.",
+    )
+    meta_desc = _plain_text(intro) or default_desc
+    if len(meta_desc) > 200:
+        meta_desc = meta_desc[:197].rstrip() + "..."
+    public_origin = os.environ.get("PBQP_DESK_PUBLIC_URL", DEFAULT_PUBLIC_ORIGIN).rstrip("/") or DEFAULT_PUBLIC_ORIGIN
+    canonical_path = cur_path if cur_path.startswith("/") else f"/{cur_path}"
+    canonical_url = f"{public_origin}{canonical_path}"
+    og_image_url = f"{public_origin}{OG_IMAGE_PATH}"
+    og_locale = "en_US" if lang == "en" else "zh_CN"
+    social_meta = (
+        f'<meta name="description" content="{escape(meta_desc, quote=True)}">'
+        f'<link rel="canonical" href="{escape(canonical_url, quote=True)}">'
+        '<meta property="og:type" content="website">'
+        '<meta property="og:site_name" content="PEqualBQP Desk · OneMoreBench">'
+        f'<meta property="og:locale" content="{og_locale}">'
+        f'<meta property="og:title" content="{escape(full_title, quote=True)}">'
+        f'<meta property="og:description" content="{escape(meta_desc, quote=True)}">'
+        f'<meta property="og:url" content="{escape(canonical_url, quote=True)}">'
+        f'<meta property="og:image" content="{escape(og_image_url, quote=True)}">'
+        '<meta property="og:image:type" content="image/png">'
+        '<meta property="og:image:width" content="1200">'
+        '<meta property="og:image:height" content="630">'
+        f'<meta property="og:image:alt" content="{escape(full_title, quote=True)}">'
+        '<meta name="twitter:card" content="summary_large_image">'
+        f'<meta name="twitter:title" content="{escape(full_title, quote=True)}">'
+        f'<meta name="twitter:description" content="{escape(meta_desc, quote=True)}">'
+        f'<meta name="twitter:image" content="{escape(og_image_url, quote=True)}">'
+    )
     return Html(
         f'<!doctype html><html lang="{html_lang}" data-grid="on"><head>'
         f'<meta charset="utf-8">'
-        f'<meta name="viewport" content="width=device-width, initial-scale=1">{meta}'
-        f"<title>{escape(title)} · PEqualBQP Desk</title>"
+        f'<meta name="viewport" content="width=device-width, initial-scale=1">{meta}{social_meta}'
+        f"<title>{escape(full_title)}</title>"
         f'<link rel="icon" type="image/svg+xml" href="{FAVICON_PATH}">'
         f'<link rel="alternate" type="application/atom+xml" title="PEqualBQP Proofs" href="/feed.atom">'
         f"<style>{STYLE}</style></head>"

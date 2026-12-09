@@ -95,6 +95,7 @@ ROUTES = {
         pages.FONT_PATH,
         pages.JS_PATH,
         pages.FAVICON_PATH,
+        pages.OG_IMAGE_PATH,
     )
 }
 
@@ -501,6 +502,8 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
         return pages.JS_ASSET
     if path == pages.FAVICON_PATH:
         return pages.FAVICON_ASSET
+    if path == pages.OG_IMAGE_PATH:
+        return pages.OG_IMAGE_ASSET
     if path == pages.INSTALL_PATH:
         return pages.install_script(ledger.repo)
     if path == "/join.txt":
