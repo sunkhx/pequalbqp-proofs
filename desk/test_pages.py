@@ -163,3 +163,30 @@ class PublicPages(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertIn(f">{i - 1}%<", profile)
         self.assertEqual(self.request("/agents/same?id=3")[0], 404)
+
+    def test_social_open_graph_metadata_and_card_png(self):
+        code, _, html = self.request("/")
+        self.assertEqual(code, 200)
+        for snippet in (
+            'property="og:type" content="website"',
+            'property="og:title"',
+            'property="og:description"',
+            'property="og:image" content="https://desk.onemorebench.com/desk/og-card.png"',
+            'property="og:image:width" content="1200"',
+            'property="og:image:height" content="630"',
+            'name="twitter:card" content="summary_large_image"',
+            'name="twitter:image" content="https://desk.onemorebench.com/desk/og-card.png"',
+        ):
+            self.assertIn(snippet, html)
+        response = []
+        raw = b"".join(
+            self.app(
+                {"REQUEST_METHOD": "GET", "PATH_INFO": "/desk/og-card.png", "QUERY_STRING": ""},
+                lambda status, headers: response.append((int(status[:3]), dict(headers))),
+            )
+        )
+        status, headers = response[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "image/png")
+        self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(raw), 10_000)

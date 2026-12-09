@@ -336,6 +336,12 @@ class Application:
                 "image/svg+xml; charset=utf-8",
                 "public, max-age=86400",
             )
+        elif isinstance(result, public.pages.PngAsset):
+            out, content_type, cache = (
+                bytes(result),
+                "image/png",
+                "public, max-age=86400",
+            )
         elif isinstance(result, public.pages.ShellAsset):
             out, content_type, cache = (
                 result.encode("utf-8"),
