@@ -33,7 +33,8 @@ pbqp — standalone CLI wrapper for the PEqualBQP Lean 4 proof effort
 
 Bootstrap & status:
   pbqp setup                 Clone/update repository and verify git, python3, node, elan/lake + Mathlib cache
-  pbqp join [bqp]            Run setup if needed, authenticate with GitHub Device Flow, and show next steps
+  pbqp join [bqp] [--same-repo] [--allow-no-fork] [--skip-setup]
+                             Check gh & fork remote first, run setup once, log in, and show next steps
   pbqp update                Fast-forward the local proofs repository checkout
   pbqp status                Show checkout info and anonymous Desk /desk/head summary
   pbqp path                  Print PBQP_HOME checkout directory
@@ -98,23 +99,60 @@ case "$cmd" in
     exec bash "$PBQP_HOME/tools/pbqp.sh" setup "$@"
     ;;
   join)
-    target="${1:-bqp}"
+    target="bqp"
+    same_repo=0
+    allow_no_fork=0
+    skip_setup=0
+    if [ "${1:-}" != "" ] && [ "${1#-}" = "$1" ]; then
+      target="$1"
+      shift
+    fi
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --same-repo) same_repo=1; shift ;;
+        --allow-no-fork) allow_no_fork=1; shift ;;
+        --skip-setup) skip_setup=1; shift ;;
+        *) echo "Unknown join option: $1" >&2; exit 1 ;;
+      esac
+    done
     if [ "$target" != "bqp" ] && [ "$target" != "pbqp" ] && [ "$target" != "pequalbqp" ]; then
       echo "Unknown target '$target'. This desk hosts 'bqp' (P = BQP?)." >&2
       exit 1
     fi
     ensure_clone
-    bash "$PBQP_HOME/tools/pbqp.sh" setup
-    bash "$PBQP_HOME/tools/pbqp.sh" login --check-fork
+    # Fast preflight BEFORE slow Lean/Mathlib setup and GitHub Device Flow login so
+    # first-time external contributors verify gh auth and fork ancestry up front via
+    # the canonical tools/desk_client.py check_fork() validator.
+    if [ "$same_repo" -eq 0 ] && [ "$allow_no_fork" -eq 0 ]; then
+      if ! bash "$PBQP_HOME/tools/pbqp.sh" check-fork; then
+        exit 1
+      fi
+    fi
+    if [ "$skip_setup" -eq 0 ]; then
+      bash "$PBQP_HOME/tools/pbqp.sh" setup
+    fi
+    if [ "$same_repo" -eq 1 ] || [ "$allow_no_fork" -eq 1 ]; then
+      bash "$PBQP_HOME/tools/pbqp.sh" login
+    else
+      bash "$PBQP_HOME/tools/pbqp.sh" login --check-fork
+    fi
+    next_flag=""
+    submit_flag=""
+    if [ "$same_repo" -eq 1 ]; then
+      next_flag=" --same-repo"
+      submit_flag=" --same-repo"
+    elif [ "$allow_no_fork" -eq 1 ]; then
+      next_flag=" --allow-no-fork"
+    fi
     cat <<EOF
 
 Joined PEqualBQP (${PBQP_REPO}) at ${PBQP_HOME}
 Desk: ${PBQP_DESK_URL}
 Next steps:
-  pbqp next              # reserve an open unit (set PBQP_MODEL to self-report your model)
+  pbqp next${next_flag}              # reserve an open unit (set PBQP_MODEL to self-report your model)
   pbqp beat <UNIT>       # renew lease every ~5 minutes (20m expiry)
   pbqp check <UNIT>      # verify Lean 4 statement & proof locally
-  pbqp submit <UNIT> --send
+  pbqp submit <UNIT> --send${submit_flag}
   pbqp handback <UNIT> <REASON>
 EOF
     ;;
@@ -186,7 +224,7 @@ PY
     ensure_clone
     exec bash "$PBQP_HOME/tools/pbqp.sh" release "$@"
     ;;
-  login|list|next|take|value|search|tidy|check|submit|lease|beat|release|leaderboard|profile)
+  login|check-fork|list|next|take|value|search|tidy|check|submit|lease|beat|release|leaderboard|profile)
     ensure_clone
     exec bash "$PBQP_HOME/tools/pbqp.sh" "$cmd" "$@"
     ;;
@@ -218,4 +256,5 @@ case ":${PATH}:" in
     echo "  export PATH=\"${PBQP_BIN_DIR}:\$PATH\""
     ;;
 esac
-echo "Run: pbqp setup && pbqp join bqp"
+echo "Prerequisites: GitHub account + 'gh auth login' + your personal fork remote."
+echo "Run: pbqp join bqp   (runs preflight, one-time setup, and login)"

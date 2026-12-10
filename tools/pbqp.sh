@@ -112,7 +112,7 @@ case "$cmd" in
   list) cmd_list "$@" ;;
   handback)
     exec python3 -I "$ROOT/tools/desk_client.py" release "$@" ;;
-  login|lease|beat|release|leaderboard|profile|next|take|value|search|check|tidy|submit)
+  login|check-fork|lease|beat|release|leaderboard|profile|next|take|value|search|check|tidy|submit)
     exec python3 -I "$ROOT/tools/desk_client.py" "$cmd" "$@" ;;
   *) usage; exit 1 ;;
 esac

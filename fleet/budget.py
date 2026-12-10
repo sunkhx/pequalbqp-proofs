@@ -4,12 +4,21 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
+import os
 from pathlib import Path
+import re
 import time
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class BudgetExceededError(RuntimeError):
     """Raised before making a model call when a hard daily ceiling would be breached."""
+
+
+class BudgetCorruptedError(BudgetExceededError):
+    """Raised when an existing budget ledger file is unreadable or malformed (fail-closed)."""
 
 
 class BudgetLedger:
@@ -35,30 +44,78 @@ class BudgetLedger:
     def _today(self):
         return datetime.fromtimestamp(int(self.clock()), timezone.utc).strftime("%Y-%m-%d")
 
+    @staticmethod
+    def _validate_utc_date(date_val, label):
+        if not isinstance(date_val, str) or not _DATE_RE.fullmatch(date_val):
+            raise ValueError(f"budget ledger invalid YYYY-MM-DD {label}")
+        try:
+            parsed = datetime.strptime(date_val, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"budget ledger invalid calendar date {label}: {date_val!r}") from exc
+        if parsed.strftime("%Y-%m-%d") != date_val:
+            raise ValueError(f"budget ledger non-canonical calendar date {label}: {date_val!r}")
+
+    @staticmethod
+    def _validate_counters(entry, label):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        for key in ("calls", "input_tokens", "output_tokens"):
+            val = entry.get(key)
+            if type(val) is not int or val < 0:
+                raise ValueError(f"{label} field '{key}' must be a non-negative integer")
+        usd = entry.get("usd")
+        if not isinstance(usd, (int, float)) or type(usd) is bool:
+            raise ValueError(f"{label} field 'usd' must be a finite non-negative number")
+        try:
+            usd_f = float(usd)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"{label} field 'usd' is out of float range") from exc
+        if not math.isfinite(usd_f) or usd_f < 0.0:
+            raise ValueError(f"{label} field 'usd' must be a finite non-negative number")
+
+    @classmethod
+    def _validate_loaded_ledger(cls, data):
+        cls._validate_counters(data, "budget ledger")
+        cls._validate_utc_date(data.get("date"), "'date'")
+        rested = data.get("rested_seats", [])
+        if not isinstance(rested, list) or not all(isinstance(s, str) for s in rested):
+            raise ValueError("budget ledger field 'rested_seats' must be a list of strings")
+        hist = data.get("history")
+        if hist is not None:
+            if not isinstance(hist, dict):
+                raise ValueError("budget ledger field 'history' must be an object when present")
+            for hday, entry in hist.items():
+                cls._validate_utc_date(hday, f"history key {hday!r}")
+                cls._validate_counters(entry, f"budget ledger history[{hday!r}]")
+
     def load(self):
         day = self._today()
         history = {}
-        if self.path.is_file():
+        if os.path.lexists(self.path):
             try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if data.get("date") == day:
-                    return data
-                prev_day = data.get("date")
-                prev_hist = data.get("history")
-                if isinstance(prev_hist, dict):
-                    history.update(prev_hist)
-                if isinstance(prev_day, str) and prev_day:
-                    history[prev_day] = {
-                        "calls": int(data.get("calls", 0)),
-                        "input_tokens": int(data.get("input_tokens", 0)),
-                        "output_tokens": int(data.get("output_tokens", 0)),
-                        "usd": float(data.get("usd", 0.0)),
-                    }
-                    # Retain at most the 7 most recent prior UTC days for cross-midnight reconciliation
-                    for stale in sorted(history)[:-7]:
-                        history.pop(stale, None)
-            except (OSError, ValueError):
-                pass
+                raw = self.path.read_text(encoding="utf-8")
+                data = json.loads(raw)
+                self._validate_loaded_ledger(data)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                raise BudgetCorruptedError(
+                    f"budget ledger {self.path} is corrupted or unreadable ({type(exc).__name__}: {exc}); "
+                    "pausing paid calls without overwriting existing ledger"
+                ) from exc
+            if data["date"] == day:
+                return data
+            prev_day = data["date"]
+            prev_hist = data.get("history")
+            if isinstance(prev_hist, dict):
+                history.update(prev_hist)
+            history[prev_day] = {
+                "calls": data["calls"],
+                "input_tokens": data["input_tokens"],
+                "output_tokens": data["output_tokens"],
+                "usd": float(data["usd"]),
+            }
+            # Retain at most the 7 most recent prior UTC days for cross-midnight reconciliation
+            for stale in sorted(history)[:-7]:
+                history.pop(stale, None)
         res = {
             "date": day,
             "calls": 0,
