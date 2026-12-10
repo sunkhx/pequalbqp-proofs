@@ -221,10 +221,31 @@ jobs:
             jq -c --arg url "$run_url" --arg attempt "$attempt_url" --arg ctx "$STATUS_CONTEXT" 'first(.[][] | select(.context==$ctx and (.target_url==$url or .target_url==$attempt) and .creator.login=="github-actions[bot]")) // {}')
           state=$(jq -r '.state // ""' <<< "$status_json")
           desc=$(jq -r '.description // ""' <<< "$status_json")
+          pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" 2>/dev/null || echo '{}')
+          base_ref=$(jq -r '.base.ref // ""' <<< "$pr_json")
+          head_repo=$(jq -r '.head.repo.full_name // ""' <<< "$pr_json")
+          head_ref=$(jq -r '.head.ref // ""' <<< "$pr_json")
+          files_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" 2>/dev/null || echo '[]')
+          proof_path=$(jq -r 'if (type=="array" and length==1) then (.[0].filename // "") else "" end' <<< "$files_json")
+          [[ "$base_ref" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && "$base_ref" != *".."* ]] || base_ref="main"
+          [[ "$head_repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || head_repo="<FORK_OWNER>/<FORK_REPO>"
+          [[ "$head_ref" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && "$head_ref" != *".."* ]] || head_ref="<PR_BRANCH>"
+          [[ "$proof_path" =~ ^lean/PEqualBQP/Outside/[A-Za-z0-9_]+\.lean$ ]] || proof_path="<PROOF_FILE>"
+          rebase_cmd=$(cat <<EOF
+          \`\`\`sh
+          git fetch https://github.com/${GITHUB_REPOSITORY}.git ${base_ref} && git checkout --detach FETCH_HEAD
+          git fetch https://github.com/${head_repo}.git refs/heads/${head_ref} && git checkout FETCH_HEAD -- ${proof_path}
+          git commit -m "Rebase proof onto ${base_ref}"
+          git push --force-with-lease=refs/heads/${head_ref}:${HEAD} https://github.com/${head_repo}.git HEAD:refs/heads/${head_ref}
+          \`\`\`
+          EOF
+          )
           case "$state" in
             success)
               verdict=ACCEPTED
-              note="Next: eligible single-file PRs on the current \`main\` base auto-merge via \`land-proof\`. If \`main\` advances only with unrelated proof additions, rerun \`pbqp submit <UNIT> --send\` to fast-forward refresh and preserve your lease; if \`main\` received maintenance changes outside \`Outside/\`, rebuild a clean linear proof commit on top of current \`main\` (\`git fetch upstream main && git rebase upstream/main && git push --force-with-lease\`) and re-verify (do not use GitHub's merge-style Update branch after maintenance commits). Unleased PRs settle with 0 proof points and full public attribution."
+              note=$(printf '%s\n\n%s' \
+                "Next: eligible single-file PRs on the current \`${base_ref}\` base auto-merge via \`land-proof\`. If \`${base_ref}\` advances only with unrelated proof additions, rerun \`pbqp submit <UNIT> --send\` to fast-forward refresh and preserve your lease. If \`${base_ref}\` received maintenance changes outside \`Outside/\`, do not use GitHub's merge-style Update branch; from a clean checkout, rebuild a single linear proof commit on current \`${GITHUB_REPOSITORY}\` \`${base_ref}\` and update this PR's branch (\`${head_repo}\` \`${head_ref}\`):" \
+                "$rebase_cmd"$'\n\n'"Unleased PRs settle with 0 proof points and full public attribution.")
               ;;
             failure)
               verdict=REJECTED
@@ -233,7 +254,9 @@ jobs:
             error)
               verdict=FAULT
               if [[ "$desc" == *"Desk acceptance"* ]]; then
-                note="Kernel verification passed, but Desk intake confirmation failed (inspect the \`desk-accepted\` job in [this attempt]($attempt_url)). If it rejected a merge-commit or maintenance-base refresh, do not merely rerun: rebuild a clean linear proof commit on top of current \`main\` (\`git fetch upstream main && git rebase upstream/main && git push --force-with-lease\`) so the PR adds only your proof file, then let verification run again."
+                note=$(printf '%s\n\n%s' \
+                  "Kernel verification passed, but Desk intake confirmation failed (inspect the \`desk-accepted\` job in [this attempt]($attempt_url)). If it rejected a merge-commit or maintenance-base refresh, do not merely rerun: from a clean checkout, rebuild a single linear proof commit on top of current \`${GITHUB_REPOSITORY}\` \`${base_ref}\` and update this PR's exact head branch (\`${head_repo}\` \`${head_ref}\`), then let verification issue a fresh ticket:" \
+                  "$rebase_cmd")
               else
                 note="Checker infrastructure error (see [this attempt]($attempt_url)); rerun this workflow once runners recover."
               fi
