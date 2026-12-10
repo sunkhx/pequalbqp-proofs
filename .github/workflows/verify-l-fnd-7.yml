@@ -22,7 +22,6 @@ jobs:
       PBQP_DESK_URL: ''
       MATHLIB_NO_CACHE_ON_UPDATE: '1'
       LAKE_ARTIFACT_CACHE: 'false'
-      PEQUALBQP_HOME: ${{ runner.temp }}/pbqp-home
     steps:
       - name: Check out the exact verification commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -34,6 +33,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "PEQUALBQP_HOME=$RUNNER_TEMP/pbqp-home" >> "$GITHUB_ENV"
           git merge-base --is-ancestor "$BASE_REV" HEAD
           python3 - <<'PY'
           import hashlib
