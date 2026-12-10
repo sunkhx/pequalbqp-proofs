@@ -297,6 +297,12 @@ export function buildLandingCommits(repoDir, mainTip, batch, {
 
 function main() {
   const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === 'check-policy') {
+    if (rest.length !== 2 || rest[0] !== 'single' || rest[1] !== '1') {
+      throw new LandError('UNSUPPORTED_BATCH', 'Scored landing requires mode=single and max_batch=1');
+    }
+    return;
+  }
   if (cmd === 'plan-stdin') {
     const mode = rest[0] || 'chain';
     const maxBatch = Number(rest[1] || MAX_BATCH_DEFAULT);

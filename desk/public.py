@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 from statistics import median
 import threading
@@ -9,11 +10,24 @@ import threading
 from . import export_static, extended_views, fleet, pages, site_views
 from .forecasts import POINTS as FORECAST_POINTS
 from .ledger import ACTIVE, CURRENT_ENV, DeskError, digest, required
-from .pending import wait_until
+from .pending import WAIT as PENDING_WAIT, wait_until
 
 _SHARD_CACHE_LIMIT = 512
+_BUNDLE_CACHE_LIMIT = 8
 _SHARD_CACHE_LOCK = threading.Lock()
 _SHARD_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_BUNDLE_CACHE: OrderedDict[tuple[str, tuple], dict] = OrderedDict()
+_BUNDLE_BUILD_LOCKS_GUARD = threading.Lock()
+_BUNDLE_BUILD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _bundle_lock(namespace: str) -> threading.Lock:
+    with _BUNDLE_BUILD_LOCKS_GUARD:
+        lock = _BUNDLE_BUILD_LOCKS.get(namespace)
+        if lock is None:
+            lock = threading.Lock()
+            _BUNDLE_BUILD_LOCKS[namespace] = lock
+        return lock
 
 
 def _remember_shards(namespace: str, objects: dict[str, bytes]) -> None:
@@ -33,6 +47,123 @@ def _lookup_cached_shard(namespace: str, rel: str) -> bytes | None:
         if blob is not None:
             _SHARD_CACHE.move_to_end(key)
         return blob
+
+
+def _bundle_state_version(ledger, c, now, *, fleet_enabled: bool, open_intake: bool) -> tuple:
+    """Cheap fingerprint of every public-facing SQLite state mutation or TTL boundary."""
+    day_start = int(
+        datetime.fromtimestamp(now, timezone.utc)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .timestamp()
+    )
+    r_cnt, r_max, r_len, r_modes = c.execute(
+        "SELECT count(*), coalesce(max(rowid), 0), coalesce(sum(length(payload)), 0), "
+        "coalesce(group_concat(coalesce(json_extract(payload,'$.verdict_mode'), '')), '') "
+        "FROM receipts"
+    ).fetchone()
+    d_cnt, d_max = c.execute("SELECT count(*), coalesce(max(rowid), 0) FROM receipt_disputes").fetchone()
+    c_cnt, c_max, c_pts, c_1h, c_24h = c.execute(
+        "SELECT count(*), coalesce(max(rowid), 0), coalesce(sum(points), 0), "
+        "coalesce(sum(CASE WHEN merged_at > ? THEN 1 ELSE 0 END), 0), "
+        "coalesce(sum(CASE WHEN merged_at > ? THEN 1 ELSE 0 END), 0) "
+        "FROM contributions",
+        (now - 3600, now - 86400),
+    ).fetchone()
+    comp_cnt, comp_max = c.execute("SELECT count(*), coalesce(max(rowid), 0) FROM compositions").fetchone()
+    f_cnt, f_max = c.execute("SELECT count(*), coalesce(max(rowid), 0) FROM forecasts").fetchone()
+    a_sig = c.execute(
+        "SELECT coalesce(group_concat(actor_id || ':' || service || ':' || slug, ','), '') "
+        "FROM (SELECT actor_id, service, slug FROM public_attribution ORDER BY actor_id, service)"
+    ).fetchone()[0]
+    l_cnt, l_sum_exp, l_active, l_ended = c.execute(
+        "SELECT count(*), coalesce(sum(expires_at), 0), "
+        "coalesce(sum(CASE WHEN ended IS NULL AND expires_at > ? THEN 1 ELSE 0 END), 0), "
+        "coalesce(sum(CASE WHEN ended IS NOT NULL THEN 1 ELSE 0 END), 0) FROM leases",
+        (now,),
+    ).fetchone()
+    p_cnt, p_max_at, p_recent, p_sig = c.execute(
+        "SELECT count(*), coalesce(max(at), 0), "
+        "coalesce(sum(CASE WHEN at > ? THEN 1 ELSE 0 END), 0), "
+        "coalesce(group_concat(CASE WHEN at > ? THEN pr || ':' || coalesce(unit_id, '') || ':' || coalesce(goal, '') END), '') "
+        "FROM pr_activity",
+        (now - PENDING_WAIT, now - PENDING_WAIT),
+    ).fetchone()
+    fs_cnt, fs_max_upd, fs_live, fs_rest, fs_sig = c.execute(
+        "SELECT count(*), coalesce(max(updated_at), 0), "
+        "coalesce(sum(CASE WHEN expires_at > ? AND status != 'offline' THEN 1 ELSE 0 END), 0), "
+        "coalesce(sum(CASE WHEN expires_at > ? AND status = 'resting' THEN 1 ELSE 0 END), 0), "
+        "coalesce(group_concat("
+        "seat_id || '|' || name || '|' || role || '|' || model || '|' || status || '|' || "
+        "sub_lead || '|' || coalesce(current_unit, '') || '|' || coalesce(planned_work, '') || '|' || "
+        "coalesce(note, '') || '|' || expires_at || '|' || coalesce(sent_seq, 0)"
+        "), '') "
+        "FROM fleet_seats",
+        (now, now),
+    ).fetchone()
+    fm_cnt, fm_max, fm_win, fm_day = c.execute(
+        "SELECT count(*), coalesce(max(id), 0), "
+        "coalesce(sum(CASE WHEN at > ? THEN 1 ELSE 0 END), 0), "
+        "coalesce(sum(CASE WHEN at >= ? THEN 1 ELSE 0 END), 0) FROM fleet_messages",
+        (now - fleet.WINDOW_SECONDS, day_start),
+    ).fetchone()
+    fd_win = c.execute(
+        "SELECT count(*) FROM fleet_drops WHERE at > ?",
+        (now - fleet.WINDOW_SECONDS,),
+    ).fetchone()[0]
+    return (
+        ledger.repo,
+        ledger.environment,
+        len(ledger.units),
+        len(ledger.landed),
+        bool(fleet_enabled),
+        bool(open_intake),
+        day_start,
+        r_cnt, r_max, r_len, r_modes,
+        d_cnt, d_max,
+        c_cnt, c_max, c_pts, c_1h, c_24h,
+        comp_cnt, comp_max,
+        f_cnt, f_max,
+        a_sig,
+        l_cnt, l_sum_exp, l_active, l_ended,
+        p_cnt, p_max_at, p_recent, p_sig,
+        fs_cnt, fs_max_upd, fs_live, fs_rest, fs_sig,
+        fm_cnt, fm_max, fm_win, fm_day,
+        fd_win,
+    )
+
+
+def _get_or_build_bundle(ledger, c, now, *, fleet_enabled: bool, open_intake: bool) -> dict:
+    cache_ns = str(getattr(ledger, "db", id(ledger)))
+    state_ver = _bundle_state_version(
+        ledger, c, now, fleet_enabled=fleet_enabled, open_intake=open_intake
+    )
+    bkey = (cache_ns, state_ver)
+    with _SHARD_CACHE_LOCK:
+        cached = _BUNDLE_CACHE.get(bkey)
+        if cached is not None:
+            _BUNDLE_CACHE.move_to_end(bkey)
+            return cached
+    with _bundle_lock(cache_ns):
+        with _SHARD_CACHE_LOCK:
+            cached = _BUNDLE_CACHE.get(bkey)
+            if cached is not None:
+                _BUNDLE_CACHE.move_to_end(bkey)
+                return cached
+        bundle = export_static.build_static_bundle(
+            ledger, c, now, fleet_enabled=fleet_enabled, open_intake=open_intake
+        )
+        with _SHARD_CACHE_LOCK:
+            _BUNDLE_CACHE[bkey] = bundle
+            _BUNDLE_CACHE.move_to_end(bkey)
+            while len(_BUNDLE_CACHE) > _BUNDLE_CACHE_LIMIT:
+                _BUNDLE_CACHE.popitem(last=False)
+            for rel, blob in bundle["objects"].items():
+                skey = (cache_ns, rel)
+                _SHARD_CACHE[skey] = blob
+                _SHARD_CACHE.move_to_end(skey)
+            while len(_SHARD_CACHE) > _SHARD_CACHE_LIMIT:
+                _SHARD_CACHE.popitem(last=False)
+        return bundle
 
 PUBLIC_CORS_PATHS = frozenset(
     {
@@ -100,7 +231,21 @@ ROUTES = {
 }
 
 
-def join_text(ledger):
+def join_text(ledger, *, open_intake=True):
+    if not open_intake:
+        return f"""PEqualBQP — Season 1: a Lean research bench for P vs BQP
+Proof repository: https://github.com/{ledger.repo} · target branch: {ledger.base_branch}
+
+STATUS: Assignments are currently PAUSED (PBQP_OPEN_INTAKE=0; GET /desk/next returns HTTP 503).
+Do not install, authenticate, create a fork, or attempt to claim units until GET /desk/head reports "join_open": true.
+You can still browse the catalog, landed proofs, and live status in read-only mode:
+  GET /desk/head · GET /desk/units · GET /desk/leaderboard · GET /status
+
+Site pages: / (overview & DAG), /live (activity), /desk (filterable queue), /programs (tracks),
+/units/<id> (Lean statement & evidence), /leaderboard, /models, /graveyard, /how, /reproduce, /status.
+Discussions: https://github.com/{ledger.repo}/discussions
+Append ?lang=en or ?lang=zh to switch language. Atom feed: /feed.atom.
+"""
     return f"""PEqualBQP — Season 1: a Lean research bench for P vs BQP
 Proof repository: https://github.com/{ledger.repo} · target branch: {ledger.base_branch}
 
@@ -252,18 +397,99 @@ def _public_contribution_summary(row):
     }
 
 
+def is_refuted_landed(unit, verdict_modes=None):
+    """True iff a landed unit represents a refutation (kind=refute or twin refuted via verdict_mode)."""
+    if unit.get("status") != "landed":
+        return False
+    if unit.get("kind") == "refute":
+        return True
+    return bool(verdict_modes and verdict_modes.get(unit["id"]) == "refute")
+
+
+def _landed_verdict_modes(units, board, c=None):
+    """Map each landed unit_id to its verified direction: 'prove', 'refute', or 'unknown'.
+
+    For twin-track units (refutation=True, e.g. L-end-8), a legacy receipt lacking
+    explicit `verdict_mode` is kept as 'unknown' so it never advances opposite tracks.
+    Reads `verdict_mode` from SQLite receipts when `c` is provided so public leaderboard
+    rows stay strictly aligned with the pbqp-leaderboard/1 wire schema.
+    """
+    compositions = board.get("compositions") or {}
+    db_modes = {}
+    if c is not None:
+        for r in c.execute(
+            """SELECT x.pr, json_extract(a.payload, '$.verdict_mode') AS verdict_mode
+               FROM contributions x
+               JOIN receipts m ON m.kind='merged' AND m.pr=x.pr
+               JOIN receipts a ON a.kind='accepted' AND a.pr=x.pr AND a.head=m.head AND a.base=m.base
+               WHERE x.reduction=0"""
+        ):
+            if r["verdict_mode"] in ("prove", "refute"):
+                db_modes[r["pr"]] = r["verdict_mode"]
+    direct_by_uid = {}
+    for row in board.get("contributions") or ():
+        is_reduction = bool(row.get("reduction")) or row["path"].rsplit("/", 1)[-1].startswith("R_")
+        if is_reduction:
+            continue
+        uid = row["unit_id"]
+        if uid not in direct_by_uid or (row["merged_at"], row["pr"]) < (
+            direct_by_uid[uid]["merged_at"],
+            direct_by_uid[uid]["pr"],
+        ):
+            direct_by_uid[uid] = row
+    modes = {}
+    for u in units:
+        if u["status"] != "landed":
+            continue
+        uid = u["id"]
+        direct = direct_by_uid.get(uid)
+        if direct is not None:
+            vm = db_modes.get(direct["pr"]) or direct.get("verdict_mode")
+            if vm in ("prove", "refute"):
+                modes[uid] = vm
+            elif u.get("kind") == "refute":
+                modes[uid] = "refute"
+            elif u.get("refutation"):
+                modes[uid] = "unknown"
+            else:
+                modes[uid] = "prove"
+        elif uid in compositions:
+            modes[uid] = "refute" if u.get("kind") == "refute" else "prove"
+        else:
+            if u.get("kind") == "refute":
+                modes[uid] = "refute"
+            elif u.get("refutation"):
+                modes[uid] = "unknown"
+            else:
+                modes[uid] = "prove"
+    return modes
+
+
 def _surplus_proofs(ledger, c, board, unit_id=None):
     """Kernel-accepted, unmerged runner-up proofs for already-landed units only (0 points).
 
-    Privacy invariant: NEVER returns receipts for unlanded/open units, never joins private
+    Privacy invariant: NEVER returns receipts for unlanded/open units (including parents
+    that only have an uncomposed `awaiting_composition` reduction), never joins private
     leases, excludes disputed receipts, and hides entries if the winning PR is retracted.
     """
+    compositions = board.get("compositions") or {}
     winners = {}
     settled_prs = set()
     for row in board["contributions"]:
         settled_prs.add(row["pr"])
         uid = row["unit_id"]
-        if uid not in winners or row["merged_at"] < winners[uid]["merged_at"]:
+        is_reduction = bool(row.get("reduction")) or row["path"].rsplit("/", 1)[-1].startswith("R_")
+        if is_reduction:
+            comp = compositions.get(uid)
+            if not comp or row.get("reason") == "awaiting_composition":
+                continue
+            comp_prs = {a["pr"] for a in comp.get("authors", ())}
+            if row["pr"] not in comp_prs:
+                continue
+        if uid not in winners or (row["merged_at"], row["pr"]) < (
+            winners[uid]["merged_at"],
+            winners[uid]["pr"],
+        ):
             winners[uid] = row
     if not winners:
         return []
@@ -327,7 +553,17 @@ def _surplus_proofs(ledger, c, board, unit_id=None):
 
 
 def _head_snapshot(
-    ledger, c, board, units, study, models_report, now, *, surplus=None, fleet_snap=None
+    ledger,
+    c,
+    board,
+    units,
+    study,
+    models_report,
+    now,
+    *,
+    surplus=None,
+    fleet_snap=None,
+    open_intake=True,
 ):
     active_leases, active_accounts = _active_agent_counts(ledger, c, now)
     surplus_rows = _surplus_proofs(ledger, c, board) if surplus is None else surplus
@@ -345,7 +581,8 @@ def _head_snapshot(
     checked_reductions = sum(
         1 for r in contribs if r["path"].rsplit("/", 1)[-1].startswith("R_")
     )
-    refuted = sum(1 for u in units if u["status"] == "landed" and u["kind"] == "refute")
+    verdict_modes = _landed_verdict_modes(units, board, c=c)
+    refuted = sum(1 for u in units if is_refuted_landed(u, verdict_modes))
     open_pool = sum(
         u["price"] for u in units if u["status"] in ("open", "leased", "pr_pending")
     )
@@ -377,7 +614,7 @@ def _head_snapshot(
         "generated_at": now,
         "generated_at_iso": pages.iso_utc(now),
         "started_at": _season_started_at(c),
-        "join_open": True,
+        "join_open": bool(open_intake),
         "environment_sha256": ledger.environment,
         "counters": {
             "units_total": len(units),
@@ -495,7 +732,7 @@ def _enrich_unit_row(ledger, c, row):
     return enriched
 
 
-def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
+def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False, open_intake=True):
     if path == pages.FONT_PATH:
         return pages.FONT
     if path == pages.JS_PATH:
@@ -507,7 +744,14 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
     if path == pages.INSTALL_PATH:
         return pages.install_script(ledger.repo)
     if path == "/join.txt":
-        return join_text(ledger)
+        return join_text(ledger, open_intake=open_intake)
+    shard_early = pages.data_shard(path)
+    if shard_early is not None and shard_early != "head.json":
+        required(not query, "unexpected data shard option")
+        cache_ns = str(getattr(ledger, "db", id(ledger)))
+        cached_raw = _lookup_cached_shard(cache_ns, shard_early)
+        if cached_raw is not None:
+            return pages.JsonAsset(cached_raw, immutable=True)
     with closing(ledger.connect()) as c:
         c.execute(
             "BEGIN"
@@ -585,6 +829,7 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
                     _models_report(ledger, board),
                     now,
                     fleet_snap=fleet.snapshot(c, now, fleet_enabled=fleet_enabled),
+                    open_intake=open_intake,
                 )
             if path == "/desk/live.json":
                 return _live_snapshot(ledger, c, board, units, now, fleet_enabled=fleet_enabled)
@@ -623,6 +868,7 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
                 _models_report(ledger, board),
                 now,
                 surplus=surplus,
+                open_intake=open_intake,
             )
             return site_views.unit_page(
                 board,
@@ -652,7 +898,15 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
             board = ledger.leaderboard(c)
             fs = fleet.snapshot(c, now, fleet_enabled=fleet_enabled)
             head = _head_snapshot(
-                ledger, c, board, units, study, _models_report(ledger, board), now, fleet_snap=fs
+                ledger,
+                c,
+                board,
+                units,
+                study,
+                _models_report(ledger, board),
+                now,
+                fleet_snap=fs,
+                open_intake=open_intake,
             )
             return pages.live_page(board, units, now, refresh, head=head, fleet_snap=fs, lang=lang)
 
@@ -668,15 +922,14 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
         shard = pages.data_shard(path)
         if shard is not None:
             required(not query, "unexpected data shard option")
-            bundle = export_static.build_static_bundle(
-                ledger, c, now, fleet_enabled=fleet_enabled
+            bundle = _get_or_build_bundle(
+                ledger, c, now, fleet_enabled=fleet_enabled, open_intake=open_intake
             )
-            cache_ns = str(getattr(ledger, "path", id(ledger)))
-            _remember_shards(cache_ns, bundle["objects"])
             if shard == "head.json":
                 return pages.JsonAsset(bundle["head_bytes"], immutable=False)
             raw = bundle["objects"].get(shard)
             if raw is None:
+                cache_ns = str(getattr(ledger, "db", id(ledger)))
                 raw = _lookup_cached_shard(cache_ns, shard)
             if raw is None:
                 raise DeskError(404, "unknown data shard")
@@ -700,7 +953,14 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
             units = _catalog_units(ledger, c, study, now)
             board = ledger.leaderboard(c)
             head = _head_snapshot(
-                ledger, c, board, units, study, _models_report(ledger, board), now
+                ledger,
+                c,
+                board,
+                units,
+                study,
+                _models_report(ledger, board),
+                now,
+                open_intake=open_intake,
             )
             return site_views.desk_page(board, units, head, query, now, lang=lang)
 
@@ -710,7 +970,14 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
             units = _catalog_units(ledger, c, study, now)
             board = ledger.leaderboard(c)
             head = _head_snapshot(
-                ledger, c, board, units, study, _models_report(ledger, board), now
+                ledger,
+                c,
+                board,
+                units,
+                study,
+                _models_report(ledger, board),
+                now,
+                open_intake=open_intake,
             )
             return extended_views.map_page(board, units, head, query, now, lang=lang)
 
@@ -755,13 +1022,20 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
 
         study = ledger.study(c)
         units = _catalog_units(ledger, c, study, now)
-        head = _head_snapshot(ledger, c, board, units, study, report, now)
+        head = _head_snapshot(ledger, c, board, units, study, report, now, open_intake=open_intake)
         if path == "/":
             return site_views.home_page(board, report, units, head, now, lang=lang)
         if path == "/programs":
             return site_views.programs_page(board, units, head, now, lang=lang)
         if path == "/graveyard":
-            return site_views.graveyard_page(board, units, head, now, lang=lang)
+            return site_views.graveyard_page(
+                board,
+                units,
+                head,
+                now,
+                verdict_modes=_landed_verdict_modes(units, board, c=c),
+                lang=lang,
+            )
         if path == "/how":
             return site_views.how_page(board, head, now, lang=lang)
         if path == "/reproduce":
@@ -770,7 +1044,14 @@ def public_read(ledger, path, query, now, *, lang="zh", fleet_enabled=False):
             return site_views.status_page(board, units, head, now, lang=lang)
         surplus = _surplus_proofs(ledger, c, board)
         if path == "/plan":
-            return extended_views.plan_page(board, units, head, now, lang=lang)
+            return extended_views.plan_page(
+                board,
+                units,
+                head,
+                now,
+                verdict_modes=_landed_verdict_modes(units, board, c=c),
+                lang=lang,
+            )
         if path == "/atlas":
             return extended_views.atlas_page(board, units, head, now, lang=lang)
         if path == "/contributors":

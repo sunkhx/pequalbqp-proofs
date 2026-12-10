@@ -1,24 +1,21 @@
-# Phase 2 batch proof landing (single / chain / octopus) via split-privilege git push.
-# Opt-in via repository variable PBQP_BATCH_LAND == 'true' (Phase 1 land-proof.yml remains active otherwise).
+# Until the Desk can settle a multi-PR merge, use the single-PR merge API and its protections.
 name: Batch land verified proofs
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Landing mode: single, chain, or octopus'
+        description: 'Scored receipt settlement supports single only'
         required: false
         type: choice
         options:
-          - chain
-          - octopus
           - single
-        default: chain
+        default: single
       max_batch:
-        description: 'Maximum disjoint verified PRs to land in one run (1-32)'
+        description: 'Maximum PRs to land (1)'
         required: false
         type: string
-        default: '8'
+        default: '1'
       dry_run:
         description: 'Plan and print batch without pushing to main'
         required: false
@@ -33,153 +30,78 @@ concurrency:
   group: land-proof
   cancel-in-progress: false
 
+env:
+  REQUIRE_DESK: 'true'
+  PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+
 jobs:
   plan:
-    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.PBQP_BATCH_LAND == 'true')
+    if: github.ref == 'refs/heads/main' && github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.PBQP_BATCH_LAND == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
       statuses: read
+      actions: read
     outputs:
-      count: ${{ steps.plan.outputs.count }}
-      mode: ${{ steps.plan.outputs.mode }}
-      batch_json: ${{ steps.plan.outputs.batch_json }}
-      main_tip: ${{ steps.plan.outputs.main_tip }}
+      action: ${{ steps.select.outputs.action }}
+      pr: ${{ steps.select.outputs.pr }}
+      base: ${{ steps.select.outputs.base }}
+      head: ${{ steps.select.outputs.head }}
+      path: ${{ steps.select.outputs.path }}
+      run_id: ${{ steps.select.outputs.run_id }}
+      attempt: ${{ steps.select.outputs.attempt }}
+      bind: ${{ steps.select.outputs.bind }}
     steps:
-      - name: Checkout trusted landing script only
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .github/scripts/land-by-push.mjs
-            lean/PEqualBQP/Outside
-
-      - name: Select maximal conflict-free FIFO batch
-        id: plan
+          sparse-checkout: .github/scripts
+      - name: Select one bound proof
+        id: select
         env:
           GH_TOKEN: ${{ github.token }}
-          LAND_MODE: ${{ inputs.mode || 'chain' }}
-          MAX_BATCH: ${{ inputs.max_batch || '8' }}
+          LAND_MODE: ${{ inputs.mode || 'single' }}
+          MAX_BATCH: ${{ inputs.max_batch || '1' }}
         run: |
-          set -euo pipefail
-          MAIN_TIP="$(git rev-parse HEAD)"
-          python3 - "$MAIN_TIP" <<'PY' | node .github/scripts/land-by-push.mjs plan-stdin "$LAND_MODE" "$MAX_BATCH" > "$RUNNER_TEMP/plan.json"
-          import json, os, pathlib, subprocess, sys
-          main_tip = sys.argv[1]
-          existing = [
-              p.as_posix()
-              for p in sorted(pathlib.Path("lean/PEqualBQP/Outside").glob("*.lean"))
-          ]
-          raw = subprocess.check_output(
-              ["gh", "api", "--paginate", f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls?state=open&base=main&per_page=100"],
-              text=True,
-          )
-          prs = json.loads(raw) if raw.strip() else []
-          cands = []
-          for pr in prs:
-              if pr.get("draft"):
-                  continue
-              num = pr["number"]
-              files = json.loads(subprocess.check_output(
-                  ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{num}/files?per_page=10"],
-                  text=True,
-              ))
-              if len(files) != 1 or files[0].get("status") != "added":
-                  continue
-              st = json.loads(subprocess.check_output(
-                  ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{pr['head']['sha']}/status"],
-                  text=True,
-              ))
-              kernel_ok = any(
-                  s.get("context") == "PEqualBQP / Lean kernel" and s.get("state") == "success"
-                  for s in st.get("statuses", [])
-              )
-              cands.append({
-                  "pr": num,
-                  "head": pr["head"]["sha"],
-                  "base": pr["base"]["sha"],
-                  "path": files[0]["filename"],
-                  "blobSha": files[0]["sha"],
-                  "kernelOk": kernel_ok,
-                  "mode": "100644",
-              })
-          print(json.dumps({"mainTip": main_tip, "existingPaths": existing, "candidates": cands}))
-          PY
-          COUNT="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d["selected"]))' "$RUNNER_TEMP/plan.json")"
-          BATCH="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d["selected"], separators=(",",":")))' "$RUNNER_TEMP/plan.json")"
-          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
-          echo "mode=$LAND_MODE" >> "$GITHUB_OUTPUT"
-          echo "main_tip=$MAIN_TIP" >> "$GITHUB_OUTPUT"
-          {
-            echo "batch_json<<PBQP_EOF"
-            echo "$BATCH"
-            echo "PBQP_EOF"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo "### Batch Land Plan (\`${LAND_MODE}\`)"
-            echo "- Selected: **${COUNT}** PR(s) onto \`${MAIN_TIP:0:12}\`"
-            echo '```json'
-            cat "$RUNNER_TEMP/plan.json"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          node .github/scripts/land-by-push.mjs check-policy "$LAND_MODE" "$MAX_BATCH"
+          python3 -I .github/scripts/land_proof.py select --github-output "$GITHUB_OUTPUT"
 
   apply:
     needs: plan
-    if: >-
-      needs.plan.outputs.count != '0' &&
-      vars.PBQP_BATCH_LAND == 'true' &&
-      inputs.dry_run != true &&
-      github.ref_name == github.event.repository.default_branch
+    if: needs.plan.outputs.action == 'merge' && vars.PBQP_BATCH_LAND == 'true' && inputs.dry_run != true && github.ref == 'refs/heads/main'
+    environment: land-by-push
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    environment: land-by-push
     permissions:
       contents: read
+      pull-requests: read
+      actions: read
+      statuses: read
     steps:
-      - name: Checkout trusted repo bare history without contributor files
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-          fetch-depth: 0
-
-      - name: Build verified object-database merge commit(s) and push with short-lived token
+          sparse-checkout: .github/scripts
+      - name: Revalidate the selected ticket and merge its PR
         env:
+          LAND_READ_TOKEN: ${{ github.token }}
           LAND_APP_ID: ${{ secrets.LAND_APP_ID }}
           LAND_APP_KEY: ${{ secrets.LAND_APP_KEY }}
-          LAND_TOKEN_SCOPE: push
-          LAND_MODE: ${{ needs.plan.outputs.mode }}
-          MAIN_TIP: ${{ needs.plan.outputs.main_tip }}
-          BATCH_JSON: ${{ needs.plan.outputs.batch_json }}
+          LAND_TOKEN_SCOPE: merge
+          PLAN_ACTION: merge
+          PLAN_PR: ${{ needs.plan.outputs.pr }}
+          PLAN_BASE: ${{ needs.plan.outputs.base }}
+          PLAN_HEAD: ${{ needs.plan.outputs.head }}
+          PLAN_PATH: ${{ needs.plan.outputs.path }}
+          PLAN_RUN_ID: ${{ needs.plan.outputs.run_id }}
+          PLAN_ATTEMPT: ${{ needs.plan.outputs.attempt }}
+          PLAN_BIND: ${{ needs.plan.outputs.bind }}
         run: |
           set -euo pipefail
           TOKEN="$(node .github/scripts/land-app-token.mjs)"
           printf '::add-mask::%s\n' "$TOKEN"
-          unset LAND_APP_KEY LAND_APP_ID
-          cleanup() {
-            rm -f "$RUNNER_TEMP/land.index"
-            if [ -n "${TOKEN:-}" ]; then
-              printf '%s' "$TOKEN" | node .github/scripts/land-app-token.mjs --revoke || true
-              unset TOKEN
-            fi
-          }
-          trap cleanup EXIT
-          NEW_TIP="$(node --input-type=module - "$PWD" "$MAIN_TIP" "$LAND_MODE" "$RUNNER_TEMP/land.index" <<'JS'
-          import { execFileSync } from 'node:child_process';
-          import { buildLandingCommits } from './.github/scripts/land-by-push.mjs';
-          const [repoDir, mainTip, mode, indexFile] = process.argv.slice(2);
-          const batch = JSON.parse(process.env.BATCH_JSON || '[]');
-          for (const item of batch) {
-            execFileSync('git', ['-C', repoDir, 'fetch', '-q', '--no-tags', 'origin', `pull/${item.pr}/head`]);
-          }
-          const res = buildLandingCommits(repoDir, mainTip, batch, { mode, indexFile });
-          console.error(JSON.stringify({ mode: res.mode, commits: res.commits.length, landed: res.landed.map((x) => x.pr) }));
-          process.stdout.write(res.newTip);
-          JS
-          )"
-          AUTH="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c "http.extraHeader=Authorization: Basic ${AUTH}" push --no-follow-tags \
-            --force-with-lease="refs/heads/main:${MAIN_TIP}" \
-            origin "${NEW_TIP}:refs/heads/main"
-          echo "Pushed verified ${LAND_MODE} tip ${NEW_TIP}" >> "$GITHUB_STEP_SUMMARY"
+          unset LAND_APP_ID LAND_APP_KEY
+          trap 'printf %s "$TOKEN" | node .github/scripts/land-app-token.mjs --revoke || true' EXIT
+          GH_TOKEN="$TOKEN" python3 -I .github/scripts/land_proof.py apply

@@ -222,7 +222,7 @@ def login(desk):
             raise DeskError('Invalid Desk login response.')
         desk.save_token(result.get('token'))
         print(f'Signed in to {desk.url} as {result["login"]}.')
-        return
+        return result['login']
     raise DeskError('Device code expired. Run tools/pbqp.sh login again.')
 
 
@@ -786,6 +786,60 @@ def _claim_finished(desk, unit, requested):
     take(desk, options, _catalog(), target=unit)
 
 
+def _remote_repos():
+    repos = set()
+    for name in _git('remote').decode().splitlines():
+        url = _git('remote', 'get-url', '--', name).decode().strip()
+        match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^?#]+)', url)
+        candidate = match[1].removesuffix('.git') if match else ''
+        if _valid_repo(candidate):
+            repos.add(candidate.lower())
+    return repos
+
+
+def _fork_help(repo, user=None):
+    login = user or '<your-github-login>'
+    if user and user.lower() == repo.split('/')[0].lower():
+        return ('Configure one GitHub remote for your own fork of the assigned repository. '
+                'Repository owners can instead run pbqp next --same-repo and pbqp submit UNIT --send --same-repo.')
+    return ('Configure one GitHub remote for your own fork of the assigned repository.\n'
+            f'  cd {shlex.quote(str(ROOT))}\n'
+            '  gh repo fork --remote --remote-name fork\n'
+            f'If the fork already exists, add it with:\n'
+            f'  git remote add fork https://github.com/{login}/{repo.split("/")[1]}.git\n'
+            'Maintainers with push access may use --same-repo for next/take and submit.')
+
+
+def _personal_fork(repo, user, remotes):
+    forks = [r for r in remotes if r.split('/')[0] == user.lower() and r != repo.lower()]
+    if len(forks) != 1:
+        raise DeskError(_fork_help(repo, user))
+    return forks[0]
+
+
+def _verify_fork(repo, fork, user, info):
+    if (fork.lower() == repo.lower() or info.get('full_name', '').lower() != fork.lower()
+            or info.get('fork') is not True or user.lower() != fork.split('/')[0].lower()
+            or (info.get('owner') or {}).get('login', '').lower() != user.lower()
+            or repo.lower() not in [(info.get(k) or {}).get('full_name', '').lower() for k in ('parent', 'source')]):
+        raise DeskError('The tracking remote must be your own fork of the assigned repository.\n' + _fork_help(repo, user))
+
+
+def check_fork(expected_login=None):
+    repo = os.environ.get('PBQP_REPO', 'xi-zhao/pequalbqp-proofs')
+    if not _valid_repo(repo):
+        raise DeskError('Invalid PBQP_REPO.')
+    try:
+        user = _github('user')['login']
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise DeskError('Authenticate the GitHub CLI with gh auth login or configure GH_TOKEN.\n'
+                        + _fork_help(repo)) from exc
+    if expected_login and user.lower() != expected_login.lower():
+        raise DeskError(f'GitHub CLI is using another account. Run gh auth switch --user {expected_login}.')
+    fork = _personal_fork(repo, user, _remote_repos())
+    _verify_fork(repo, fork, user, _github(f'repos/{fork}'))
+
+
 def submit(desk, args, unit, *, reclaimed=False):
     uid = unit['id']
     if args.unleased:
@@ -809,33 +863,11 @@ def submit(desk, args, unit, *, reclaimed=False):
     same_repo = bool(getattr(args, 'same_repo', False))
     if args.send:
         if same_repo:
-            matched = set()
-            for name in _git('remote').decode().splitlines():
-                url = _git('remote', 'get-url', '--', name).decode().strip()
-                match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^?#]+)', url)
-                candidate = match[1].removesuffix('.git') if match else ''
-                if _valid_repo(candidate) and candidate.lower() == repo.lower():
-                    matched.add(repo)
-            if not matched:
+            if repo.lower() not in _remote_repos():
                 raise DeskError('Configure a GitHub remote pointing to the assigned repository for --same-repo.')
             fork = repo
         else:
-            # Choose the GitHub user's own fork. Resolve names again on GitHub before any push.
-            forks = set()
-            for name in _git('remote').decode().splitlines():
-                url = _git('remote', 'get-url', '--', name).decode().strip()
-                match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^?#]+)', url)
-                candidate = match[1].removesuffix('.git') if match else ''
-                if _valid_repo(candidate) and candidate.split('/')[0].lower() == user.lower() and candidate.lower() != repo.lower():
-                    forks.add(candidate)
-            if len(forks) != 1:
-                if user.lower() == repo.split('/')[0].lower():
-                    raise DeskError(
-                        'Configure one GitHub remote for your own fork of the assigned repository. '
-                        '(Repository owners cannot fork their own repo; rerun with --same-repo.)'
-                    )
-                raise DeskError('Configure one GitHub remote for your own fork of the assigned repository.')
-            fork = forks.pop()
+            fork = _personal_fork(repo, user, _remote_repos())
         mode, rel = _checked_proof(unit, record, args.mode, None)
     else:
         fork, branch, head = _tracked_head()
@@ -848,10 +880,8 @@ def submit(desk, args, unit, *, reclaimed=False):
             raise DeskError('With --same-repo, the remote must be the assigned repository with push access.')
         if not args.send and branch == base:
             raise DeskError('Refusing to open a same-repo PR from the target base branch itself.')
-    elif (fork.lower() == repo.lower() or info['full_name'].lower() != fork.lower() or info['fork'] is not True
-            or user.lower() != fork.split('/')[0].lower() or info['owner']['login'].lower() != user.lower()
-            or repo.lower() not in [(info.get(key) or {}).get('full_name', '').lower() for key in ('parent', 'source')]):
-        raise DeskError('The tracking remote must be your own fork of the assigned repository.')
+    else:
+        _verify_fork(repo, fork, user, info)
     lease = None
     if lid is not None:
         lease = desk.request('lease', query={'id': lid})
@@ -970,7 +1000,7 @@ def submit(desk, args, unit, *, reclaimed=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='tools/pbqp.sh')
     sub = parser.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('login')
+    sub.add_parser('login').add_argument('--check-fork', action='store_true', help='check the signed-in contributor’s fork')
     sub.add_parser('leaderboard')
     profile = sub.add_parser('profile', description='Publish or clear your own optional attribution. Old public copies may remain.')
     profile.add_argument('service', choices=('x', 'linkedin'))
@@ -1004,6 +1034,8 @@ def main(argv=None):
             p.add_argument('unit')
         if name in ('next', 'take'):
             p.add_argument('--kind', choices=('prove', 'refute', 'cut', 'value', 'search'))
+            p.add_argument('--allow-no-fork', action='store_true', help='take a lease before configuring a fork')
+            p.add_argument('--same-repo', action='store_true', help='submit using a maintainer branch in the assigned repository')
             p.add_argument('--another', action='store_true')
             p.add_argument('--model', default=os.environ.get('PBQP_MODEL', ''))
             p.add_argument('--level', default='')
@@ -1058,7 +1090,14 @@ def main(argv=None):
         if args.cmd == 'submit':
             return submit(Desk(url), args, unit)
         if url:
-            return take(Desk(url), args, catalog, target=unit)
+            desk = Desk(url)
+            host = (urlsplit(url).hostname or '').lower()
+            test_host = host in ('localhost', '127.0.0.1', '::1') or host.endswith(
+                ('.test', '.example', '.invalid', '.localhost')
+            )
+            if not (args.same_repo or args.allow_no_fork) and (not test_host or os.environ.get('PBQP_REPO')):
+                check_fork()
+            return take(desk, args, catalog, target=unit)
         print('Local practice (no Desk lease, no points).', file=sys.stderr)
         if not unit:
             candidates = catalog.values()
@@ -1076,7 +1115,9 @@ def main(argv=None):
         return local_file(unit, args.mode)
     desk = Desk(url)
     if args.cmd == 'login':
-        login(desk)
+        signed_in = login(desk)
+        if args.check_fork:
+            check_fork(signed_in)
     else:
         if args.cmd == 'leaderboard':
             result = desk.request('leaderboard', auth=False)

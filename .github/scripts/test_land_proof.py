@@ -1,6 +1,11 @@
 """Offline unit and workflow-security tests for land_proof.py and land-proof.yml."""
 
+import base64
+import hashlib
 import importlib.util
+import os
+import re
+from unittest.mock import patch
 import json
 from pathlib import Path
 import sys
@@ -37,7 +42,9 @@ class FakeGitHub:
             "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
             "head": {"sha": HEAD},
         }
-        self.files = [{"filename": PROOF, "status": "added"}]
+        self.raw = b'proof fixture\n'
+        self.blob_sha = 'd' * 40
+        self.files = [{"filename": PROOF, "status": "added", "sha": self.blob_sha}]
         self.statuses = [
             {
                 "context": land_proof.CONTEXT,
@@ -48,6 +55,8 @@ class FakeGitHub:
             }
         ]
         self.run = {
+            "id": 555,
+            "pull_requests": [],
             "path": land_proof.WORKFLOW_PATH,
             "event": "pull_request_target",
             "status": "completed",
@@ -61,13 +70,24 @@ class FakeGitHub:
             {"name": "desk-accepted", "status": "completed", "conclusion": "success"},
             {"name": "report", "status": "completed", "conclusion": "success"},
         ]
-        self.compare = {"status": "ahead", "files": [{"filename": PROOF, "status": "added"}]}
+        self.compare = {"status": "ahead", "files": self.files.copy()}
         self.protection = {
             "required_status_checks": {"strict": True, "contexts": [land_proof.CONTEXT]},
             "enforce_admins": {"enabled": True},
         }
         self.merge_response = {"merged": True, "sha": "c" * 40}
         self.merge_error = None
+        self.sign()
+
+    def sign(self, *, number=7, path=PROOF, base=BASE, head=HEAD, digest=None):
+        digest = digest or hashlib.sha256(self.raw).hexdigest()
+        run_id, attempt = self.run["id"], self.run["run_attempt"]
+        ticket = f"{REPO.lower()}\n{number}\n{base}\n{head}\n{path}\n{digest}\n{run_id}\n{attempt}"
+        self.bind = hashlib.sha256(ticket.encode()).hexdigest()[:32]
+        self.statuses[0].update(description=f"ACCEPTED · pr=#{number} · a={attempt} · bind={self.bind}",
+                                target_url=f"https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}")
+        self.jobs[-1]["steps"] = [dict(name=f"Proof ticket {self.bind}",
+                                       status="completed", conclusion="success")]
 
     def __call__(self, path, *, method="GET", body=None, paginate=False, items_key=None):
         self.calls.append((method, path, body))
@@ -78,15 +98,18 @@ class FakeGitHub:
             return {"object": {"sha": self.tip}}
         if path.startswith(f"{root}/pulls?"):
             return list(self.open_prs)
-        if path == f"{root}/pulls/7":
-            return dict(self.pr)
-        if path == f"{root}/pulls/7/files?per_page=100":
+        if re.fullmatch(root + r"/pulls/\d+", path):
+            return dict(self.pr, number=int(path.split("/")[-1]))
+        if re.fullmatch(root + r"/pulls/\d+/files\?per_page=100", path):
             return list(self.files)
         if path == f"{root}/commits/{HEAD}/statuses?per_page=100":
             return list(self.statuses)
-        if path == f"{root}/actions/runs/555":
+        run_root = f"{root}/actions/runs/{self.run['id']}"
+        if path == f"{root}/git/blobs/{self.blob_sha}":
+            return dict(sha=self.blob_sha, size=len(self.raw), encoding="base64", content=base64.b64encode(self.raw).decode())
+        if path in (run_root, f"{run_root}/attempts/{self.run['run_attempt']}"):
             return dict(self.run)
-        if path == f"{root}/actions/runs/555/jobs?per_page=100":
+        if path in (f"{run_root}/jobs?per_page=100", f"{run_root}/attempts/{self.run['run_attempt']}/jobs?per_page=100"):
             return list(self.jobs)
         if path == f"{root}/compare/{BASE}...{HEAD}":
             return dict(self.compare)
@@ -96,7 +119,7 @@ class FakeGitHub:
             if self.merge_error is not None:
                 raise self.merge_error
             return dict(self.merge_response)
-        if path == f"{root}/actions/runs/555/rerun-failed-jobs" and method == "POST":
+        if path == f"{root}/actions/runs/555/rerun" and method == "POST":
             return {}
         raise AssertionError(f"unexpected API call: {method} {path}")
 
@@ -114,6 +137,7 @@ class LandProofTests(unittest.TestCase):
                 "base": BASE,
                 "run_id": 555,
                 "path": PROOF,
+                "attempt": 1, "bind": gh.bind,
             },
         )
         # select must stay strictly read-only.
@@ -131,8 +155,8 @@ class LandProofTests(unittest.TestCase):
     def test_select_supports_reduction_files(self):
         gh = FakeGitHub()
         red = "lean/PEqualBQP/Outside/R_end_1_1.lean"
-        gh.files = [{"filename": red, "status": "added"}]
-        gh.compare = {"status": "ahead", "files": [{"filename": red, "status": "added"}]}
+        gh.files[0]["filename"] = red
+        gh.sign(path=red)
         plan = land_proof.select_action(gh, REPO, desk_enabled=True)
         self.assertEqual(plan["action"], "merge")
         self.assertEqual(plan["path"], red)
@@ -164,6 +188,48 @@ class LandProofTests(unittest.TestCase):
             mutate(gh)
             self.assertEqual(land_proof.select_action(gh, REPO, desk_enabled=True), {"action": "none"})
 
+    def test_shared_head_is_bound_to_one_pr_even_with_empty_run_pr_list(self):
+        gh = FakeGitHub()
+        gh.open_prs = [{"number": 11}, {"number": 10}]
+        gh.sign(number=10)
+        self.assertEqual(land_proof.select_action(gh, REPO, desk_enabled=True)["pr"], 10)
+        self.assertEqual(land_proof.select_action(gh, REPO, target_pr=11, desk_enabled=True), {"action": "none"})
+
+    def test_unbound_or_mismatched_ticket_is_rejected(self):
+        mutations = [
+            lambda g: g.statuses[0].update(description="ACCEPTED"),
+            lambda g: g.statuses[0].update(creator={"login": "other-bot"}),
+            lambda g: g.statuses[0].update(target_url=f"https://github.com/{REPO}/actions/runs/555"),
+            lambda g: g.run.update(run_attempt=2),
+            lambda g: g.sign(base="5" * 40),
+            lambda g: g.sign(path=PROOF.replace("2", "3")),
+            lambda g: g.sign(digest="3" * 64),
+            lambda g: g.jobs[-1].update(steps=[]),
+            lambda g: g.jobs[-1]["steps"][0].update(conclusion="skipped"),
+            lambda g: setattr(g, "raw", b"x" * (512 * 1024 + 1)),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                gh = FakeGitHub()
+                plan = land_proof.select_action(gh, REPO, desk_enabled=True)
+                mutate(gh)
+                self.assertEqual(land_proof.select_action(gh, REPO, desk_enabled=True), {"action": "none"})
+                self.assertFalse(land_proof.apply_action(gh, REPO, plan)["applied"])
+                self.assertFalse(any(m == "PUT" for m, _, _ in gh.calls))
+
+    def test_apply_rejects_a_new_valid_attempt_after_selection(self):
+        gh = FakeGitHub()
+        plan = land_proof.select_action(gh, REPO, desk_enabled=True)
+        gh.run.update(run_attempt=2)
+        gh.sign()
+        self.assertFalse(land_proof.apply_action(gh, REPO, plan)["applied"])
+
+    def test_scored_mode_requires_a_desk_before_api_access(self):
+        with patch.dict(os.environ, dict(GITHUB_REPOSITORY=REPO, REQUIRE_DESK="true", PBQP_DESK_URL=" "), clear=True):
+            for cmd in ("select", "apply"):
+                with self.assertRaisesRegex(ValueError, "PBQP_DESK_URL"):
+                    land_proof.main([cmd])
+
     def test_select_ignores_rejected_proof(self):
         gh = FakeGitHub()
         gh.statuses[0].update(state="failure", description="REJECTED · kernel verdict failed")
@@ -181,7 +247,7 @@ class LandProofTests(unittest.TestCase):
         gh.calls.clear()
         res = land_proof.apply_action(gh, REPO, plan)
         self.assertTrue(res["applied"])
-        self.assertEqual(gh.calls[-1], ("POST", f"repos/{REPO}/actions/runs/555/rerun-failed-jobs", {}))
+        self.assertEqual(gh.calls[-1], ("POST", f"repos/{REPO}/actions/runs/555/rerun", {}))
 
         # Attempt 3 reaches MAX_FAULT_ATTEMPTS and must not be retried automatically.
         gh.run.update(run_attempt=3)
@@ -189,7 +255,9 @@ class LandProofTests(unittest.TestCase):
 
     def test_apply_requires_strict_admin_enforced_protection(self):
         plan = {"action": "merge", "pr": 7, "head": HEAD, "base": BASE, "run_id": 555, "path": PROOF}
+        plan.update(attempt=1, bind=FakeGitHub().bind)
         for mutate in [
+            lambda g: g.protection["required_status_checks"].update(checks=[dict(context=land_proof.CONTEXT, app_id=12)]),
             lambda g: g.protection["required_status_checks"].update(strict=False),
             lambda g: g.protection["required_status_checks"].update(contexts=["other"]),
             lambda g: g.protection["enforce_admins"].update(enabled=False),
@@ -203,12 +271,13 @@ class LandProofTests(unittest.TestCase):
     def test_apply_handles_races_without_crashing(self):
         plan = {"action": "merge", "pr": 7, "head": HEAD, "base": BASE, "run_id": 555, "path": PROOF}
 
+        plan.update(attempt=1, bind=FakeGitHub().bind)
         gh = FakeGitHub()
         gh.tip = "e" * 40
         self.assertEqual(land_proof.apply_action(gh, REPO, plan)["reason"], "base_moved")
 
         gh = FakeGitHub()
-        gh.pr["head"]["sha"] = "d" * 40
+        gh.pr["draft"] = True
         self.assertEqual(land_proof.apply_action(gh, REPO, plan)["reason"], "pr_changed")
 
         gh = FakeGitHub()
@@ -230,7 +299,7 @@ class LandProofTests(unittest.TestCase):
 
     def test_validate_plan_rejects_bad_inputs(self):
         base_plan = {"action": "merge", "pr": 7, "head": HEAD, "base": BASE, "run_id": 555, "path": PROOF}
-        for patch in [
+        for override in [
             {"action": "push"},
             {"pr": 0},
             {"pr": True},
@@ -239,14 +308,15 @@ class LandProofTests(unittest.TestCase):
             {"path": "lean/PEqualBQP/Outside/R_fnd_1_0.lean"},
             {"action": "retry", "attempt": 3},
         ]:
-            bad = dict(base_plan, **patch)
+            bad = dict(base_plan, **override)
             with self.assertRaises(ValueError):
                 land_proof.validate_plan(bad)
 
     def test_main_apply_accepts_64bit_github_run_id(self):
         big_run = 47774912502
         gh = FakeGitHub()
-        gh.statuses[0]["target_url"] = f"https://github.com/{REPO}/actions/runs/{big_run}"
+        gh.run["id"] = big_run
+        gh.sign()
         env = {
             "GITHUB_REPOSITORY": REPO,
             "GH_TOKEN": "ghs_abcdefghijklmnopqrstuvwxyz0123456789",
@@ -255,6 +325,7 @@ class LandProofTests(unittest.TestCase):
             "PLAN_HEAD": HEAD,
             "PLAN_BASE": BASE,
             "PLAN_RUN_ID": str(big_run),
+            "PLAN_ATTEMPT": "1", "PLAN_BIND": gh.bind,
             "PLAN_PATH": PROOF,
         }
         orig_make_client = land_proof.make_client

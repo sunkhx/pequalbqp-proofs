@@ -62,7 +62,8 @@ done
 SHORT="${COMMIT:0:7}"
 TARGET_DIR="${PROOFS_ROOT}/proofs-${SHORT}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-BACKUP_NAME="pre-upgrade-${SHORT}-${STAMP}.sqlite"
+RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+BACKUP_NAME="pre-upgrade-${SHORT}-${STAMP}-${RUN_ID}.sqlite"
 
 run() {
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -71,6 +72,29 @@ run() {
     "$@"
   fi
 }
+
+wrapper_revision() {
+  python3 - "$1" <<'PY'
+import ast
+import pathlib
+import re
+import sys
+
+tree = ast.parse(pathlib.Path(sys.argv[1]).read_bytes())
+pins = [node.value.value for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == 'REVISION' for t in node.targets)
+        and isinstance(node.value, ast.Constant)]
+if len(pins) != 1 or not isinstance(pins[0], str) or not re.fullmatch('[0-9a-f]{40}', pins[0]):
+    sys.exit('ERROR: expected exactly one literal REVISION pin in the host wrapper')
+print(pins[0])
+PY
+}
+
+WRAPPER="${DEPLOY_DIR}/proof_desk_service.py"
+if [ -e "$WRAPPER" ] && [ "$(wrapper_revision "$WRAPPER")" != "$COMMIT" ]; then
+  echo "ERROR: host wrapper REVISION differs from requested checkout; stage the matching wrapper first." >&2
+  exit 1
+fi
 
 echo "==> Step 1: Prepare immutable checkout ${TARGET_DIR} (${COMMIT})"
 if [ -d "$TARGET_DIR/.git" ]; then
@@ -110,17 +134,138 @@ rc() {
   )
 }
 
+# Snapshot the active wrapper as well as the env file. The next container binds
+# the staged host wrapper, whose revision pin can differ from the running one.
+ENV_FILE="${DEPLOY_DIR}/.proof-desk.env"
+rollback_dir=''
+restore_needed=0
+finish_rollout() {
+  local result=$?
+  trap - EXIT
+  if [[ "$restore_needed" == 1 ]]; then
+    echo "Restoring previous Proof Desk configuration." >&2
+    if mv -f "$rollback_dir/previous.env" "$ENV_FILE" &&
+       { [[ ! -f "$rollback_dir/previous.py" ]] || mv -f "$rollback_dir/previous.py" "$WRAPPER"; } &&
+       rc config --quiet && rc up -d --no-deps --no-build --wait proof-desk &&
+       curl -fsS --max-time 20 -o /dev/null http://127.0.0.1:8099/desk/stats; then
+      echo "Previous Proof Desk restored and /desk/stats verified." >&2
+    else
+      echo "ERROR: rollback verification failed; inspect proof-desk and $rollback_dir." >&2
+      exit 1
+    fi
+    result=1
+  fi
+  if [[ -n "$rollback_dir" ]]; then rm -rf -- "$rollback_dir"; fi
+  exit "$result"
+}
+
+if [[ "$DRY_RUN" == 0 ]]; then
+  [[ -f "$ENV_FILE" ]] || { echo "ERROR: Missing $ENV_FILE" >&2; exit 1; }
+  rollback_dir=$(mktemp -d "$DEPLOY_DIR/.proof-desk-rollout.XXXXXXXX")
+  trap finish_rollout EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  cp -p "$ENV_FILE" "$rollback_dir/previous.env"
+  cid=$(rc ps -q proof-desk || true)
+  if [[ -n "$cid" ]]; then
+    docker inspect --format '{{json .Mounts}}' "$cid" > "$rollback_dir/mounts.json"
+  fi
+  if [[ -f "$WRAPPER" ]]; then
+    cp -p "$WRAPPER" "$rollback_dir/previous.py"
+    [[ -s "$rollback_dir/mounts.json" ]] || { echo "ERROR: cannot inspect running proof-desk container" >&2; exit 1; }
+    wrapper_dest=$(python3 - "$rollback_dir/mounts.json" "$WRAPPER" <<'PY'
+import json
+import os
+import sys
+
+mounts = json.load(open(sys.argv[1], encoding="utf-8"))
+paths = [m["Destination"] for m in mounts if os.path.realpath(m["Source"]) == os.path.realpath(sys.argv[2])]
+if len(paths) != 1:
+    sys.exit("ERROR: cannot locate the active Proof Desk wrapper mount")
+print(paths[0])
+PY
+)
+    rc exec -T proof-desk cat "$wrapper_dest" > "$rollback_dir/previous.py"
+    live_revision=$(python3 - "$rollback_dir/mounts.json" "$PROOFS_ROOT" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+mounts = json.loads(Path(sys.argv[1]).read_bytes())
+root = Path(sys.argv[2]).resolve()
+paths = [Path(m["Source"]).resolve() for m in mounts]
+checkouts = [p for p in paths if p.parent == root and (p / ".git").exists()]
+if len(checkouts) != 1:
+    sys.exit("ERROR: cannot identify the running immutable checkout under --proofs-root")
+print(subprocess.check_output(["git", "-C", checkouts[0], "rev-parse", "HEAD"], text=True).strip())
+PY
+)
+    if [[ "$(wrapper_revision "$rollback_dir/previous.py")" != "$live_revision" ]]; then
+      echo 'ERROR: no matching rollback wrapper in the running container; stage wrapper updates by atomic rename.' >&2
+      exit 1
+    fi
+  fi
+  state_source=$(python3 - "$rollback_dir/mounts.json" "$ENV_FILE" "$PROOFS_ROOT" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+mounts_file = Path(sys.argv[1])
+if mounts_file.is_file() and mounts_file.stat().st_size > 0:
+    mounts = json.loads(mounts_file.read_bytes())
+    sources = [m["Source"] for m in mounts if m.get("Destination") == "/var/lib/pequalbqp" and m.get("Source")]
+    if len(sources) == 1:
+        print(sources[0])
+        sys.exit(0)
+env_file = Path(sys.argv[2])
+if env_file.is_file():
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^PBQP_STATE_DIR=(.+)$", line.strip())
+        if m:
+            val = m.group(1).strip().strip('"').strip("'")
+            if val:
+                print(val)
+                sys.exit(0)
+print(str(Path(sys.argv[3]) / "state"))
+PY
+)
+fi
+
 echo "==> Step 2: Online SQLite backup (never run init on an existing season!)"
 run mkdir -p "$BACKUP_DIR"
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] rc run --rm --no-deps -T proof-desk backup /var/lib/pequalbqp/${BACKUP_NAME}"
 else
-  rc run --rm --no-deps -T proof-desk backup "/var/lib/pequalbqp/${BACKUP_NAME}"
-  if [ -f "${PROOFS_ROOT}/state/${BACKUP_NAME}" ]; then
-    mv -n "${PROOFS_ROOT}/state/${BACKUP_NAME}" "${BACKUP_DIR}/${BACKUP_NAME}"
-    chmod 0600 "${BACKUP_DIR}/${BACKUP_NAME}"
-    echo "    Backup saved to ${BACKUP_DIR}/${BACKUP_NAME}"
+  if [[ -f "$WRAPPER" ]]; then
+    rc exec -T proof-desk python3 "$wrapper_dest" backup "/var/lib/pequalbqp/${BACKUP_NAME}"
+  else
+    rc run --rm --no-deps -T proof-desk backup "/var/lib/pequalbqp/${BACKUP_NAME}"
   fi
+  src_backup="${state_source}/${BACKUP_NAME}"
+  dst_backup="${BACKUP_DIR}/${BACKUP_NAME}"
+  if [ "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$src_backup")" != "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$dst_backup")" ]; then
+    if [ -e "$dst_backup" ]; then
+      echo "ERROR: backup destination ${dst_backup} already exists; refusing to accept stale data." >&2
+      exit 1
+    fi
+    if [ ! -s "$src_backup" ]; then
+      echo "ERROR: expected SQLite backup at ${src_backup} (from /var/lib/pequalbqp mount) was not created." >&2
+      exit 1
+    fi
+    mv -n "$src_backup" "$dst_backup"
+    if [ -e "$src_backup" ]; then
+      echo "ERROR: failed to move fresh SQLite backup from ${src_backup} to ${dst_backup} (destination collision)." >&2
+      exit 1
+    fi
+  fi
+  if [ ! -s "$dst_backup" ]; then
+    echo "ERROR: verified SQLite backup missing or empty at ${dst_backup}." >&2
+    exit 1
+  fi
+  chmod 0600 "$dst_backup"
+  echo "    Backup saved to ${dst_backup}"
 fi
 
 echo "==> Step 3: Validate Compose config (never printing expanded secrets)"
@@ -129,9 +274,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] rc config --quiet"
   echo "[dry-run] rc up -d --no-deps --no-build --wait proof-desk"
 else
-  ENV_FILE="${DEPLOY_DIR}/.proof-desk.env"
-  [ -f "$ENV_FILE" ] || { echo "ERROR: Missing ${ENV_FILE}" >&2; exit 1; }
-  python3 - "$ENV_FILE" "$TARGET_DIR" <<'PY'
+  cp -p "$ENV_FILE" "$rollback_dir/next.env"
+  python3 - "$rollback_dir/next.env" "$TARGET_DIR" <<'PY'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 target = sys.argv[2]
@@ -148,6 +292,8 @@ if not replaced:
     out.append(f"PBQP_CHECKOUT={target}")
 p.write_text("\n".join(out) + "\n", encoding="utf-8")
 PY
+  restore_needed=1
+  mv -f "$rollback_dir/next.env" "$ENV_FILE"
   rc config --quiet
   rc up -d --no-deps --no-build --wait proof-desk
 fi
@@ -157,10 +303,11 @@ for ep in "/desk/stats" "/desk/head" "/desk/live.json" "/desk/surplus" "/feed.at
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] curl -fsS -o /dev/null http://127.0.0.1:8099${ep}"
   else
-    curl -fsS -o /dev/null "http://127.0.0.1:8099${ep}"
+    curl -fsS --max-time 20 -o /dev/null "http://127.0.0.1:8099${ep}"
     echo "    OK loopback ${ep}"
   fi
 done
+restore_needed=0
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] curl -fsS ${DESK_URL}/desk/head"
 else

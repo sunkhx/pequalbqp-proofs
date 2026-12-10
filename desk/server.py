@@ -102,7 +102,7 @@ def _is_html_path(path):
 
 
 class Application:
-    def __init__(self, ledger, client_id, key, clock=time.time, *, fleet_key=None):
+    def __init__(self, ledger, client_id, key, clock=time.time, *, fleet_key=None, open_intake=True):
         if not client_id or len(key) < 32:
             raise ValueError(
                 "configure a GitHub OAuth client ID and a receipt secret of at least 32 bytes"
@@ -116,6 +116,7 @@ class Application:
             clock,
         )
         self.fleet_key = fleet_key
+        self.open_intake = bool(open_intake)
 
     def route(self, env):
         path, method = env["PATH_INFO"], env["REQUEST_METHOD"]
@@ -146,18 +147,25 @@ class Application:
             routes[path] = "GET"
         if path not in routes:
             raise DeskError(404, "unknown desk endpoint")
-        if method != routes[path]:
-            raise DeskError(405, "use " + routes[path])
+        is_public_read = bool(
+            profile or unit_page or note_page or shard is not None or path in public.ROUTES
+        )
+        allowed_methods = ("GET", "HEAD") if is_public_read else (routes[path],)
+        if method not in allowed_methods:
+            env["_pbqp_allow"] = ", ".join(allowed_methods)
+            raise DeskError(405, "use " + ", ".join(allowed_methods))
+        if path == "/desk/next" and not self.open_intake:
+            raise DeskError(503, "assignments are paused")
         try:
             query = parse_qs(
                 env.get("QUERY_STRING", ""), max_num_fields=12, keep_blank_values=True
             )
         except ValueError:
             raise DeskError(400, "too many query fields") from None
-        required(method == "GET" or not query, "POST options must be in the JSON body")
+        required(method in ("GET", "HEAD") or not query, "POST options must be in the JSON body")
         required(all(len(v) == 1 for v in query.values()), "duplicate query option")
         args = {k: v[0] for k, v in query.items()}
-        if profile or unit_page or note_page or shard is not None or path in public.ROUTES:
+        if is_public_read:
             lang = _cookie_lang(env) or _accept_lang(env)
             if _is_html_path(path) and "lang" in args:
                 chosen = args.pop("lang")
@@ -171,6 +179,7 @@ class Application:
                 int(self.clock()),
                 lang=lang,
                 fleet_enabled=self.fleet_key is not None,
+                open_intake=self.open_intake,
             )
         raw = post_body(env) if method == "POST" else None
         if path in ("/desk/fleet/heartbeat", "/desk/fleet/message"):
@@ -316,12 +325,20 @@ class Application:
             logging.exception("desk request failed")
             status, result = 500, {"error": "desk unavailable"}
         path = env["PATH_INFO"]
+        method = env.get("REQUEST_METHOD", "GET")
+        allow_hdr = env.pop("_pbqp_allow", None)
         set_lang = env.pop("_pbqp_set_lang", None)
         html_lang = set_lang or _cookie_lang(env) or _accept_lang(env)
         if status >= 400 and _is_html_path(path):
             result = public.pages.error_page(status, lang=html_lang)
         cache = "no-store"
-        extra_headers = [("X-Content-Type-Options", "nosniff")]
+        extra_headers = [
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "strict-origin-when-cross-origin"),
+            ("X-Frame-Options", "DENY"),
+        ]
+        if allow_hdr:
+            extra_headers.append(("Allow", allow_hdr))
         if path == public.pages.FONT_PATH and isinstance(result, bytes):
             out, content_type, cache = result, "font/woff2", "public, max-age=86400"
         elif isinstance(result, public.pages.JsAsset):
@@ -362,6 +379,14 @@ class Application:
                 result.body(env.get("SCRIPT_NAME", "")),
                 "text/html; charset=utf-8",
             )
+            extra_headers.append(
+                (
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data: https:; font-src 'self'; connect-src 'self'; "
+                    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+                )
+            )
             extra_headers.append(("Vary", "Accept-Language, Cookie"))
             if set_lang in ("zh", "en"):
                 extra_headers.append(
@@ -386,7 +411,7 @@ class Application:
             *extra_headers,
         ]
         start_response(f"{status} {HTTPStatus(status).phrase}", headers)
-        return [out]
+        return [b""] if method == "HEAD" else [out]
 
 
 def configured():
@@ -412,6 +437,7 @@ def configured():
         if raw_fleet
         else None
     )
+    open_intake = os.environ.get("PBQP_OPEN_INTAKE", "1").strip() == "1"
     return Application(
         # The advertised PR target is metadata. Actions verifies the repository's default branch.
         Ledger(
@@ -425,6 +451,7 @@ def configured():
         os.environ["PBQP_GITHUB_CLIENT_ID"],
         os.environ["PBQP_DESK_RECEIPT_KEY"].encode(),
         fleet_key=fleet_key,
+        open_intake=open_intake,
     )
 
 

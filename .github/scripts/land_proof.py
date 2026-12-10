@@ -6,6 +6,9 @@ or executes contributor code. Standard library only.
 """
 
 import argparse
+import base64
+import binascii
+import hashlib
 import json
 import os
 import re
@@ -125,10 +128,32 @@ def _valid_sha(value):
     return isinstance(value, str) and SHA_RE.fullmatch(value) is not None
 
 
-def _run_id_from_url(repo, target_url):
-    pattern = re.escape(f"https://github.com/{repo}/actions/runs/") + r"([1-9][0-9]{0,18})"
-    match = re.fullmatch(pattern, target_url or "")
-    return int(match.group(1)) if match else None
+def _run_from_url(repo, target_url):
+    prefix = re.escape(f"https://github.com/{repo}/actions/runs/")
+    match = re.fullmatch(prefix + r"([1-9][0-9]{0,18})(?:/attempts/([1-9][0-9]{0,8}))?", target_url or "")
+    if not match:
+        return None, None
+    return int(match[1]), int(match[2]) if match[2] else None
+
+
+def ticket_bind(repo, pr, base, head, path, proof_sha256, run_id, attempt):
+    fields = (repo.lower(), str(pr), base, head, path, proof_sha256, str(run_id), str(attempt))
+    return hashlib.sha256("\n".join(fields).encode("utf-8")).hexdigest()[:32]
+
+
+def _proof_digest(blob, sha):
+    limit = 512 * 1024
+    if (not isinstance(blob, dict) or blob.get("encoding") != "base64" or blob.get("sha") != sha
+            or type(blob.get("size")) is not int or not 0 <= blob["size"] <= limit
+            or not isinstance(blob.get("content"), str)):
+        return None
+    try:
+        raw = base64.b64decode("".join(blob["content"].splitlines()), validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if len(raw) != blob["size"]:
+        return None
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _single_added_proof_path(files):
@@ -190,7 +215,7 @@ def evaluate_pr(gh, repo, branch, base_tip, number, *, desk_enabled):
     status = _latest_kernel_status(statuses)
     if not status or (status.get("creator") or {}).get("login") != BOT_LOGIN:
         return None
-    run_id = _run_id_from_url(repo, status.get("target_url"))
+    run_id, attempt_url = _run_from_url(repo, status.get("target_url"))
     if run_id is None:
         return None
 
@@ -210,7 +235,16 @@ def evaluate_pr(gh, repo, branch, base_tip, number, *, desk_enabled):
         and pr.get("mergeable_state") == "clean"
         and base_sha == base_tip
     ):
-        jobs = gh(f"{root}/actions/runs/{run_id}/jobs?per_page=100", paginate=True, items_key="jobs")
+        if not attempt_url or attempt_url != run.get("run_attempt"):
+            return None
+        attempt_path = f"{root}/actions/runs/{run_id}/attempts/{attempt_url}"
+        witness = gh(attempt_path)
+        if not isinstance(witness, dict) or any(witness.get(k) != v for k, v in {
+            "id": run_id, "run_attempt": attempt_url, "path": WORKFLOW_PATH,
+            "event": "pull_request_target", "status": "completed", "conclusion": "success",
+        }.items()):
+            return None
+        jobs = gh(f"{attempt_path}/jobs?per_page=100", paginate=True, items_key="jobs")
         if not (_job_succeeded(jobs, "judge") and _job_succeeded(jobs, "report")):
             return None
         if desk_enabled and not _job_succeeded(jobs, "desk-accepted"):
@@ -222,8 +256,24 @@ def evaluate_pr(gh, repo, branch, base_tip, number, *, desk_enabled):
             or _single_added_proof_path(comparison.get("files")) != proof_path
         ):
             return None
+        blob_sha = files[0].get("sha")
+        if not _valid_sha(blob_sha) or comparison["files"][0].get("sha") != blob_sha:
+            return None
+        digest = _proof_digest(gh(f"{root}/git/blobs/{blob_sha}"), blob_sha)
+        if digest is None:
+            return None
+        bind = ticket_bind(repo, number, base_sha, head_sha, proof_path, digest, run_id, attempt_url)
+        if status.get("description") != f"ACCEPTED · pr=#{number} · a={attempt_url} · bind={bind}":
+            return None
+        # The digest is public. Its appearance inside this trusted attempt authenticates its issuer.
+        marker = f"Proof ticket {bind}"
+        if not any(_job_succeeded(j.get("steps", []), marker)
+                   for j in jobs if j.get("name") == "report"):
+            return None
         return {
             "action": "merge",
+            "attempt": attempt_url,
+            "bind": bind,
             "pr": number,
             "head": head_sha,
             "base": base_sha,
@@ -313,6 +363,11 @@ def validate_plan(plan):
         "run_id": run_id,
         "path": path,
     }
+    if action == "merge":
+        if (type(plan.get("attempt")) is not int or plan["attempt"] < 1
+                or not re.fullmatch(r"[0-9a-f]{32}", plan.get("bind") or "")):
+            raise ValueError("invalid binding or attempt")
+        validated.update(attempt=plan["attempt"], bind=plan["bind"])
     if action == "retry" and "attempt" in plan:
         attempt = plan["attempt"]
         if type(attempt) is not int or not (1 <= attempt < MAX_FAULT_ATTEMPTS):
@@ -325,13 +380,16 @@ def _require_strict_protection(protected):
     checks = (protected or {}).get("required_status_checks") or {}
     contexts = checks.get("contexts") or []
     enforce_admins = ((protected or {}).get("enforce_admins") or {}).get("enabled")
+    sources = [c for c in checks.get("checks", []) if c.get("context") == CONTEXT]
+    if "checks" in checks and (not sources or any(c.get("app_id") not in (None, 15368) for c in sources)):
+        raise ValueError("strict protection requires the GitHub Actions app for the kernel check")
     if not (checks.get("strict") is True and CONTEXT in contexts and enforce_admins is True):
         raise ValueError(
             "auto-land requires strict, admin-enforced 'PEqualBQP / Lean kernel' status protection"
         )
 
 
-def apply_action(gh, repo, plan):
+def apply_action(gh, repo, plan, *, reader=None, desk_enabled=True):
     """Re-verify safety invariants with the scoped Landing App token and execute one action."""
     repo = _valid_repo(repo)
     plan = validate_plan(plan)
@@ -349,34 +407,9 @@ def apply_action(gh, repo, plan):
         if live_tip != plan["base"]:
             return {**plan, "applied": False, "reason": "base_moved"}
 
-        pr = gh(f"{root}/pulls/{number}")
-        base_info = (pr or {}).get("base") or {}
-        head_info = (pr or {}).get("head") or {}
-        if (
-            not isinstance(pr, dict)
-            or pr.get("state") != "open"
-            or pr.get("draft") is not False
-            or pr.get("changed_files") != 1
-            or base_info.get("ref") != branch
-            or base_info.get("sha") != plan["base"]
-            or head_info.get("sha") != plan["head"]
-            or pr.get("mergeable_state") != "clean"
-        ):
+        fresh = evaluate_pr(reader or gh, repo, branch, live_tip, number, desk_enabled=desk_enabled)
+        if fresh != plan:
             return {**plan, "applied": False, "reason": "pr_changed"}
-
-        files = gh(f"{root}/pulls/{number}/files?per_page=100", paginate=True)
-        if _single_added_proof_path(files) != plan["path"]:
-            return {**plan, "applied": False, "reason": "files_changed"}
-
-        statuses = gh(f"{root}/commits/{plan['head']}/statuses?per_page=100", paginate=True)
-        status = _latest_kernel_status(statuses)
-        if (
-            not status
-            or status.get("state") != "success"
-            or (status.get("creator") or {}).get("login") != BOT_LOGIN
-            or _run_id_from_url(repo, status.get("target_url")) != run_id
-        ):
-            return {**plan, "applied": False, "reason": "status_changed"}
 
         try:
             answer = gh(
@@ -403,15 +436,16 @@ def apply_action(gh, repo, plan):
         or run.get("conclusion") != "failure"
         or type(attempt) is not int
         or not (1 <= attempt < MAX_FAULT_ATTEMPTS)
+        or attempt != plan.get("attempt")
     ):
         return {**plan, "applied": False, "reason": "run_changed"}
 
-    gh(f"{root}/actions/runs/{run_id}/rerun-failed-jobs", method="POST", body={})
+    gh(f"{root}/actions/runs/{run_id}/rerun", method="POST", body={})
     return {**plan, "applied": True, "attempt": attempt}
 
 
 def _write_github_output(output_path, plan):
-    fields = ["action", "pr", "head", "base", "run_id", "path", "attempt"]
+    fields = ["action", "pr", "head", "base", "run_id", "path", "attempt", "bind"]
     lines = []
     for key in fields:
         raw = "" if plan.get(key) is None else str(plan[key])
@@ -439,14 +473,21 @@ def main(argv=None):
     p_sel.add_argument("--pr", default=os.environ.get("LAND_PR", ""))
     p_sel.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
 
+    sub.add_parser("bind", help="Print the trusted judge input digest")
     sub.add_parser("apply", help="Execute a previously validated single action from env")
 
     args = parser.parse_args(argv)
     repo = _valid_repo(os.environ.get("GITHUB_REPOSITORY", ""))
+    if args.cmd == "bind":
+        print(ticket_bind(repo, os.environ["PR"], os.environ["BASE"], os.environ["HEAD"], os.environ["PROOF_PATH"],
+                          os.environ["PROOF_SHA256"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]))
+        return 0
+    desk_enabled = bool(os.environ.get("PBQP_DESK_URL", "").strip())
+    if os.environ.get("REQUIRE_DESK", "").lower() == "true" and not desk_enabled:
+        raise ValueError("PBQP_DESK_URL is required for scored landing")
     gh = make_client(os.environ.get("GH_TOKEN", ""))
 
     if args.cmd == "select":
-        desk_enabled = bool((os.environ.get("PBQP_DESK_URL") or "").strip())
         target_pr = _parse_optional_uint(args.pr, max_digits=9, label="pr")
         plan = select_action(gh, repo, desk_enabled=desk_enabled, target_pr=target_pr)
         if args.github_output:
@@ -463,8 +504,11 @@ def main(argv=None):
         "path": os.environ.get("PLAN_PATH", ""),
     }
     if os.environ.get("PLAN_ATTEMPT", "").strip():
-        plan["attempt"] = _parse_optional_uint(os.environ["PLAN_ATTEMPT"], max_digits=3, label="attempt")
-    result = apply_action(gh, repo, plan)
+        plan["attempt"] = _parse_optional_uint(os.environ["PLAN_ATTEMPT"], max_digits=9, label="attempt")
+    if plan["action"] == "merge":
+        plan["bind"] = os.environ.get("PLAN_BIND", "")
+    reader = make_client(os.environ["LAND_READ_TOKEN"]) if os.environ.get("LAND_READ_TOKEN") else gh
+    result = apply_action(gh, repo, plan, reader=reader, desk_enabled=desk_enabled)
     print(json.dumps(result, sort_keys=True))
     return 0
 

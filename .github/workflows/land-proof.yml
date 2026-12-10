@@ -29,6 +29,10 @@ on:
 
 permissions: {}
 
+env:
+  REQUIRE_DESK: 'true'
+  PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
+
 concurrency:
   group: land-proof
   cancel-in-progress: false
@@ -50,6 +54,7 @@ jobs:
       base: ${{ steps.select.outputs.base }}
       run_id: ${{ steps.select.outputs.run_id }}
       path: ${{ steps.select.outputs.path }}
+      bind: ${{ steps.select.outputs.bind }}
       attempt: ${{ steps.select.outputs.attempt }}
     steps:
       - name: Refuse a run from another branch
@@ -76,7 +81,6 @@ jobs:
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
-          PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
           LAND_PR: ${{ inputs.pr }}
           AUTO_LAND: ${{ vars.PBQP_AUTO_LAND }}
           DRY_RUN: ${{ inputs.dry_run }}
@@ -104,6 +108,9 @@ jobs:
     environment: land-by-push
     permissions:
       contents: read
+      actions: read
+      statuses: read
+      pull-requests: read
     steps:
       - name: Refuse a run from another branch
         env:
@@ -132,6 +139,8 @@ jobs:
           LAND_APP_ID: ${{ secrets.LAND_APP_ID }}
           LAND_APP_KEY: ${{ secrets.LAND_APP_KEY }}
           LAND_TOKEN_SCOPE: ${{ needs.plan.outputs.action }}
+          LAND_READ_TOKEN: ${{ github.token }}
+          PLAN_BIND: ${{ needs.plan.outputs.bind }}
           PLAN_ACTION: ${{ needs.plan.outputs.action }}
           PLAN_PR: ${{ needs.plan.outputs.pr }}
           PLAN_HEAD: ${{ needs.plan.outputs.head }}

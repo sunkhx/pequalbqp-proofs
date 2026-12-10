@@ -13,12 +13,14 @@ from contextlib import closing
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import time
 
-from . import content, fleet, pages
-from .ledger import Ledger
+from . import content, fleet, frozen, pages
+from .ledger import Ledger, PREFIX
 
 SHARD_PATH_RE = re.compile(
     r"^data/[a-z0-9_/-]+\.[0-9a-f]{12}\.json$"
@@ -166,9 +168,12 @@ def build_calendar(board, surplus=()):
     return ordered, days
 
 
-def build_plan_v2(units, head, *, generated_at=None):
+def build_plan_v2(units, head, *, board=None, verdict_modes=None, generated_at=None):
     """Critical attack paths from current frontier to P = BQP / P ≠ BQP."""
+    from . import public
+
     by_id = {u["id"]: u for u in units}
+    verdict_modes = verdict_modes if verdict_modes is not None else public._landed_verdict_modes(units, board or {})
     path_defs = [
         (
             "foundation",
@@ -177,6 +182,7 @@ def build_plan_v2(units, head, *, generated_at=None):
             ["L-fnd-1", "L-fnd-2", "L-fnd-3"],
             "确立基本门与任意量子线路的 U†U = I 幺正性及 Born 规则概率幅归一。",
             "Establishes U†U = I and Born-rule probability normalization.",
+            None,
         ),
         (
             "closures",
@@ -185,6 +191,7 @@ def build_plan_v2(units, head, *, generated_at=None):
             ["L-end-4", "L-end-5", "L-end-6"],
             "证明 P、BQP 与 UniformNand 对语言补集封闭。",
             "Complements of P, BQP, and UniformNand stay inside the same class.",
+            None,
         ),
         (
             "p-sub-bqp",
@@ -193,6 +200,7 @@ def build_plan_v2(units, head, *, generated_at=None):
             ["L-end-6", "L-end-7", "L-end-1"],
             "将带时钟 TM0 图灵机转移表编译展开为统一 NAND 电路，直接导出 P ⊆ BQP。",
             "Compiles clocked TM0 transitions into uniform NAND circuits to prove P ⊆ BQP.",
+            None,
         ),
         (
             "unand-eq-p",
@@ -201,6 +209,7 @@ def build_plan_v2(units, head, *, generated_at=None):
             ["L-end-9"],
             "在带时钟 TM0 上多项式时间模拟统一 NAND 电路求值。",
             "Simulates uniform polynomial-size NAND circuits inside clocked TM0.",
+            None,
         ),
         (
             "equality",
@@ -209,6 +218,7 @@ def build_plan_v2(units, head, *, generated_at=None):
             ["L-end-7", "L-end-1", "L-end-8", "L-end-2"],
             "结合 P ⊆ BQP 与 BQP ⊆ P 正向证明完成等式。",
             "Combines P ⊆ BQP with a positive proof of BQP ⊆ P.",
+            "prove",
         ),
         (
             "separation",
@@ -217,6 +227,7 @@ def build_plan_v2(units, head, *, generated_at=None):
             ["L-end-8", "L-end-3"],
             "由 BQP ⊆ P 的否定证伪（--refute）直接推出 P ≠ BQP。",
             "Combines a refutation of BQP ⊆ P (--refute) to prove P ≠ BQP.",
+            "refute",
         ),
         (
             "synthesis",
@@ -225,18 +236,35 @@ def build_plan_v2(units, head, *, generated_at=None):
             ["L-deq-1", "L-deq-2", "L-deq-4", "L-deq-5", "L-deq-6", "L-deq-7", "L-deq-8", "L-deq-9"],
             "CCZ/Toffoli 上界、精确最小 T-count 数值题（value）与有界词空间分片搜索（search）。",
             "Upper bounds, exact minimum T-count value units, and exhaustive search shards.",
+            None,
         ),
     ]
+
+    def _unit_satisfied(u, req_mode):
+        if u["status"] != "landed":
+            return False
+        if req_mode is not None and u.get("refutation"):
+            return verdict_modes.get(u["id"]) == req_mode
+        return True
+
     paths = []
-    for pid, title_zh, title_en, seq, note_zh, note_en in path_defs:
+    for pid, title_zh, title_en, seq, note_zh, note_en, req_mode in path_defs:
         present = [by_id[uid] for uid in seq if uid in by_id]
-        landed = sum(1 for u in present if u["status"] == "landed")
+        landed = sum(1 for u in present if _unit_satisfied(u, req_mode))
         remaining_pts = sum(
             u["price"]
             for u in present
             if u["status"] in ("open", "leased", "pr_pending")
         )
-        blockers = [u["id"] for u in present if u["status"] != "landed"]
+        blockers = [u["id"] for u in present if not _unit_satisfied(u, req_mode)]
+        unknown_dir = [
+            u["id"]
+            for u in present
+            if req_mode is not None
+            and u.get("refutation")
+            and u["status"] == "landed"
+            and verdict_modes.get(u["id"]) == "unknown"
+        ]
         paths.append(
             {
                 "id": pid,
@@ -250,6 +278,7 @@ def build_plan_v2(units, head, *, generated_at=None):
                 "remaining": len(present) - landed,
                 "remaining_points": remaining_pts,
                 "next_blocker": blockers[0] if blockers else None,
+                "direction_unknown": unknown_dir,
             }
         )
     return {
@@ -384,6 +413,7 @@ def build_static_bundle(
     models_report=None,
     surplus=None,
     fleet_enabled=False,
+    open_intake=True,
     page_size=50,
     root=content.ROOT,
 ):
@@ -400,7 +430,17 @@ def build_static_bundle(
     head = (
         head
         if head is not None
-        else public._head_snapshot(ledger, c, board, units, study, models_report, now, surplus=surplus)
+        else public._head_snapshot(
+            ledger,
+            c,
+            board,
+            units,
+            study,
+            models_report,
+            now,
+            surplus=surplus,
+            open_intake=open_intake,
+        )
     )
 
     notes = content.load_notes(root)
@@ -518,16 +558,18 @@ def build_static_bundle(
         {"schema": "pbqp-search/1", "count": len(search_docs), "docs": search_docs},
     )
 
+    verdict_modes = public._landed_verdict_modes(units, board, c=c)
     dead_units = [
         {
             "id": u["id"],
             "program": u["program"],
             "status": u["status"],
             "kind": u["kind"],
+            "verdict_mode": verdict_modes.get(u["id"]),
             "dead": list(u.get("dead", ())),
         }
         for u in units
-        if (u["status"] == "landed" and u["kind"] == "refute")
+        if public.is_refuted_landed(u, verdict_modes)
         or u["status"] == "withdrawn"
         or u.get("dead")
     ]
@@ -539,13 +581,13 @@ def build_static_bundle(
         "eliminated",
         {
             "schema": "pbqp-eliminated/1",
-            "refuted": [u for u in dead_units if u["kind"] == "refute" and u["status"] == "landed"],
+            "refuted": [u for u in dead_units if public.is_refuted_landed(u, verdict_modes)],
             "withdrawn": [u for u in dead_units if u["status"] == "withdrawn"],
             "dead_ends": [u for u in dead_units if u["dead"]],
         },
     )
 
-    plan_v2 = build_plan_v2(units, head, generated_at=anchor_ts)
+    plan_v2 = build_plan_v2(units, head, board=board, verdict_modes=verdict_modes, generated_at=anchor_ts)
     files["plan"] = _store(
         objects,
         "plan",
@@ -669,7 +711,7 @@ def build_static_bundle(
         "generated_at": now,
         "generated_at_iso": pages.iso_utc(now),
         "started_at": head["started_at"],
-        "join_open": True,
+        "join_open": bool(head.get("join_open", open_intake)),
         "counters": {
             **head["counters"],
             "points_by_program": {
@@ -723,20 +765,82 @@ def write_static_bundle(bundle, out_dir):
     return {"written_objects": written, "total_objects": len(bundle["objects"]), "version": bundle["head"]["version"]}
 
 
+def _load_git_tree_state(repo_dir: Path, rev: str = "HEAD", *, require_matching_worktree: bool = True):
+    """Load catalog units, committed Outside/ paths, and frozen env from a pinned Git tree."""
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo_dir), *args])
+
+    resolved = git("rev-parse", rev).decode().strip()
+    if require_matching_worktree:
+        head_sha = git("rev-parse", "HEAD").decode().strip()
+        if resolved != head_sha:
+            raise ValueError(
+                f"--rev {rev} ({resolved[:12]}) does not match checked-out HEAD ({head_sha[:12]}); "
+                "export from a checkout matching --rev so notes/methods/vocabulary stay consistent"
+            )
+        dirty = git(
+            "status", "--porcelain", "--untracked-files=all", "--",
+            "notes", "methods", "content", "lean/PEqualBQP/Defs", "lean/PEqualBQP/Library",
+        ).decode().strip()
+        if dirty:
+            raise ValueError(
+                "worktree has modified or untracked content/vocabulary files; "
+                "export from a clean checkout matching --rev so static shards stay reproducible"
+            )
+    catalog = json.loads(git("show", f"{resolved}:units/season-1.json"))
+    landed = [
+        p
+        for p in git("ls-tree", "-rz", "--name-only", resolved, "--", PREFIX).decode().split("\0")
+        if p
+    ]
+    return catalog["units"], landed, frozen.environment(repo_dir, resolved)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Export anonymous content-hashed JSON shards.")
     parser.add_argument("--db", required=True, help="Path to SQLite desk database")
     parser.add_argument("--out", required=True, help="Output directory for head.json and data/")
     parser.add_argument("--repo", default="xi-zhao/pequalbqp-proofs")
-    parser.add_argument("--catalog", default=str(content.ROOT / "units" / "season-1.json"))
+    parser.add_argument("--repo-dir", default=str(content.ROOT), help="Pinned proofs Git checkout")
+    parser.add_argument("--rev", default="HEAD", help="Git revision inside --repo-dir")
+    parser.add_argument("--catalog", default=None, help="Optional explicit catalog JSON path")
+    parser.add_argument("--open-intake", choices=("0", "1"), default=os.environ.get("PBQP_OPEN_INTAKE", "1"))
     parser.add_argument("--page-size", type=int, default=50)
     args = parser.parse_args(argv)
-    units_data = json.loads(Path(args.catalog).read_text(encoding="utf-8"))
-    ledger = Ledger(args.db, units_data["units"], args.repo)
+    db_path = Path(args.db).resolve(strict=True)
+    repo_dir = Path(args.repo_dir).resolve()
+    if (repo_dir / ".git").exists():
+        git_units, landed, env_sha = _load_git_tree_state(repo_dir, args.rev)
+        units = (
+            json.loads(Path(args.catalog).read_text(encoding="utf-8"))["units"]
+            if args.catalog
+            else git_units
+        )
+    elif args.catalog:
+        units = json.loads(Path(args.catalog).read_text(encoding="utf-8"))["units"]
+        landed, env_sha = (), None
+    else:
+        units = json.loads((repo_dir / "units" / "season-1.json").read_text(encoding="utf-8"))["units"]
+        landed, env_sha = (), None
+    ledger = Ledger(
+        db_path,
+        units,
+        args.repo,
+        landed,
+        environment=env_sha,
+        read_only=True,
+    )
     now = int(time.time())
     with closing(ledger.connect()) as c:
         c.execute("BEGIN")
-        bundle = build_static_bundle(ledger, c, now, page_size=args.page_size)
+        bundle = build_static_bundle(
+            ledger,
+            c,
+            now,
+            open_intake=args.open_intake == "1",
+            page_size=args.page_size,
+            root=repo_dir,
+        )
     report = write_static_bundle(bundle, args.out)
     print(json.dumps(report, indent=2))
 

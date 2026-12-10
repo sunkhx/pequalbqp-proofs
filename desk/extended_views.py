@@ -141,8 +141,8 @@ def map_page(board, units, head, query, now, *, lang="zh"):
     )
 
 
-def plan_page(board, units, head, now, *, lang="zh"):
-    plan_v2 = export_static.build_plan_v2(units, head)
+def plan_page(board, units, head, now, *, verdict_modes=None, lang="zh"):
+    plan_v2 = export_static.build_plan_v2(units, head, board=board, verdict_modes=verdict_modes)
     by_id = {u["id"]: u for u in units}
     strategy = content.load_strategy_notes()
     c = head["counters"]

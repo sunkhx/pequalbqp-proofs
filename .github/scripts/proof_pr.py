@@ -260,6 +260,7 @@ def judge(work, meta, root=ROOT):
                         raise RuntimeError('composition manifest disagrees with the frozen input')
                 certificate = dict(plan=frozen.fingerprint(meta['plan']), proof_sha256=meta['sha256'])
                 (work / 'certificate.json').write_text(json.dumps(certificate))
+            (work / 'verdict-mode').write_text({'check': 'prove', 'refute': 'refute', 'reduce': 'reduce'}[mode], encoding='ascii')
             return
         raise RuntimeError('no proof mode supplied')
     finally:

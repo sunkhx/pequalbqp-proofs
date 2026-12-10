@@ -180,6 +180,10 @@ def receipt(kind, event, env):
                      statement_sha256=env["STATEMENT_SHA256"])
         if not all(proof.values()) or not all(re.fullmatch(r"[0-9a-f]{64}", proof[k]) for k in ("sha256", "statement_sha256")):
             raise ValueError("missing or invalid intake metadata")
+        if vm := env.get('VERDICT_MODE'):
+            if vm not in ('prove', 'refute', 'reduce'):
+                raise ValueError('invalid VERDICT_MODE')
+            proof['verdict_mode'] = vm
         if env.get('PROOF_ENVIRONMENT'):
             proof['environment'] = env['PROOF_ENVIRONMENT']
         if env.get('ANSWER_JSON'):

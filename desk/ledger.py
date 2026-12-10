@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 import secrets
 import sqlite3
@@ -112,9 +113,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS single_paid_claim ON contributions(lease_id) W
 
 class Ledger:
     def __init__(
-        self, db, units, repo, landed=(), *, clock=time.time, base_branch="main", environment=None
+        self,
+        db,
+        units,
+        repo,
+        landed=(),
+        *,
+        clock=time.time,
+        base_branch="main",
+        environment=None,
+        read_only=False,
     ):
         self.db, self.repo, self.base_branch = db, repo, base_branch
+        self.read_only = bool(read_only)
         self.environment = environment or frozen.environment(frozen.ROOT)
         self.units = {u["id"]: u for u in units}
         if len(self.units) != len(units) or not units:
@@ -133,14 +144,19 @@ class Ledger:
                 shard(u)
         self.landed = set(landed)
         with closing(self.connect()) as c:
-            c.execute("PRAGMA journal_mode=WAL")
-            c.executescript(SCHEMA)
-            c.execute(
-                "INSERT OR IGNORE INTO season VALUES (1,?,?)", (repo, int(clock()))
-            )
-            bound_repo, self.starts_at = c.execute(
+            if not self.read_only:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.executescript(SCHEMA)
+                fleet.migrate(c)
+                c.execute(
+                    "INSERT OR IGNORE INTO season VALUES (1,?,?)", (repo, int(clock()))
+                )
+            row = c.execute(
                 "SELECT repo,starts_at FROM season WHERE id=1"
             ).fetchone()
+            if not row:
+                raise ValueError("missing season metadata in ledger")
+            bound_repo, self.starts_at = row
             if bound_repo != repo:
                 raise ValueError("ledger is already bound to another repository")
             if c.execute(
@@ -152,7 +168,11 @@ class Ledger:
                 )
 
     def connect(self):
-        c = sqlite3.connect(self.db, isolation_level=None, timeout=10)
+        if self.read_only:
+            uri = Path(self.db).resolve().as_uri() + "?mode=ro"
+            c = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)
+        else:
+            c = sqlite3.connect(self.db, isolation_level=None, timeout=10)
         c.row_factory = sqlite3.Row
         return c
 
@@ -585,6 +605,16 @@ class Ledger:
                 evidence = e['reduction']
                 required(cut and not frozen.CHILD.fullmatch(uid) and reductions.check_evidence(evidence) and evidence['environment'] == e.get('environment')
                          and digest(evidence['statement']) == e.get('statement_sha256'), 'invalid frozen reduction evidence')
+            if 'verdict_mode' in e:
+                vm = e['verdict_mode']
+                required(
+                    isinstance(vm, str) and vm in ('prove', 'refute', 'reduce'),
+                    'invalid verdict mode',
+                )
+                if cut:
+                    required(vm == 'reduce', 'reduction receipt must use verdict_mode=reduce')
+                else:
+                    required(vm in ('prove', 'refute'), 'direct proof receipt must use verdict_mode prove or refute')
             required(
                 e.get("unit") == uid
                 and isinstance(e.get("statement_sha256"), str)
@@ -631,8 +661,19 @@ class Ledger:
             if k == "accepted"
             else ("run_id", "login")
         )
-        if not old or any(
-            old.get(f) != e.get(f) for f in set(e) | set(old) if f not in mutable
+        # Allow backward-compatible replay between legacy accepted receipts (no verdict_mode)
+        # and enriched receipts carrying verdict_mode, while still disputing two explicit
+        # incompatible verdict_mode values.
+        vm_conflict = (
+            k == "accepted"
+            and old is not None
+            and "verdict_mode" in old
+            and "verdict_mode" in e
+            and old["verdict_mode"] != e["verdict_mode"]
+        )
+        ignored = set(mutable) | ({"verdict_mode"} if k == "accepted" else set())
+        if not old or vm_conflict or any(
+            old.get(f) != e.get(f) for f in set(e) | set(old) if f not in ignored
         ):
             # Preserve signed contradictory facts. Never let an exception roll back
             # a genuine merge observation or leave a formerly paid row in place.
@@ -656,11 +697,22 @@ class Ledger:
             return {"state": "conflict", "error": "receipt is disputed"}
         if k == 'accepted':
             c.execute('INSERT OR IGNORE INTO acceptance_runs VALUES(?,?,?,?)', (*key, e['run_id']))
-        if k == "accepted" and e["head_seen_at"] < old["head_seen_at"]:
-            c.execute(
-                "UPDATE receipts SET payload=? WHERE kind=? AND pr=? AND head=? AND base=?",
-                (json.dumps(e), k, *key),
-            )
+            merged_payload = dict(old)
+            updated = False
+            if e["head_seen_at"] < old["head_seen_at"]:
+                merged_payload["head_seen_at"] = e["head_seen_at"]
+                merged_payload["run_id"] = e["run_id"]
+                merged_payload["login"] = e["login"]
+                updated = True
+            if "verdict_mode" not in old and "verdict_mode" in e:
+                merged_payload["verdict_mode"] = e["verdict_mode"]
+                updated = True
+            if updated:
+                c.execute(
+                    "UPDATE receipts SET payload=? WHERE kind=? AND pr=? AND head=? AND base=?",
+                    (json.dumps(merged_payload), k, *key),
+                )
+                rows[k] = merged_payload
         if len(rows) != 2:
             return {"state": "awaiting_" + ("accepted" if k == "merged" else "merge")}
         a, m = rows["accepted"], rows["merged"]

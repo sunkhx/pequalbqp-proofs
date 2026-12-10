@@ -360,7 +360,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(WF.count('cancel-in-progress:'), 1)
         self.assertIn('group: proof-judge-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.sha }}-${{ github.event.pull_request.head.sha }}', job('judge'))
 
-    def test_prepare_exports_intake_bytes_not_logs_only_when_enabled(self):
+    def test_prepare_exports_intake_bytes_with_or_without_desk(self):
         prepare = job("judge").split("id: prepare\n")[1].split("      - name:")[0]
         script = textwrap.dedent(prepare.split("run: |\n")[1])
         intake = '''python3() { cp "$RUNNER_TEMP/input.json" "$RUNNER_TEMP/statement" "$RUNNER_TEMP/intake/";
@@ -376,9 +376,7 @@ class Workflow(unittest.TestCase):
                 env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output), DESK_ENABLED=str(enabled).lower())
                 subprocess.run(["bash", "-e", "-c", intake + script], env=env, check=True, capture_output=True)
                 actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                expected = dict(code="0")
-                if enabled:
-                    expected.update(meta, statement_sha256=hashlib.sha256(statement).hexdigest())
+                expected = dict(meta, code="0", statement_sha256=hashlib.sha256(statement).hexdigest())
                 self.assertEqual(actual, expected)
 
     def test_run_pending_and_report_after_new_head_base_or_close(self):
@@ -397,6 +395,8 @@ class Workflow(unittest.TestCase):
         posts.write_text('')
         env = dict(os.environ, PR='17', TARGET='main', HEAD='h', BASE='b', RESULT='success', ACCEPTED='true',
                    REJECTED='false', DESK_ENABLED='true', DELIVERY='success', POST_EXIT='0', POSTS=str(posts),
+                   PROOF_PATH=PROOF, PROOF_SHA256=ENV['PROOF_SHA256'], GITHUB_REPOSITORY='Example/Proofs',
+                   GITHUB_SERVER_URL='https://github.com', GITHUB_RUN_ID='541', GITHUB_RUN_ATTEMPT='2',
                    GITHUB_OUTPUT=os.devnull, GITHUB_STEP_SUMMARY=os.devnull, LIVE=json.dumps(live))
         run = subprocess.run(['bash', '-e', '-c', gh + script], env=env | overrides, capture_output=True)
         return run.returncode, posts.read_text()
@@ -412,6 +412,10 @@ class Workflow(unittest.TestCase):
                 code, posts = self.status_step('report', tmp, live, DESK_ENABLED=enabled, DELIVERY=delivery)
                 self.assertEqual(code, 0)
                 self.assertIn('state=success\n', posts)
+                ticket = '\n'.join(('example/proofs', '17', 'b', 'h', PROOF, ENV['PROOF_SHA256'], '541', '2'))
+                bind = hashlib.sha256(ticket.encode()).hexdigest()[:32]
+                self.assertIn(f'description=ACCEPTED · pr=#17 · a=2 · bind={bind}\n', posts)
+                self.assertIn('target_url=https://github.com/Example/Proofs/actions/runs/541/attempts/2\n', posts)
             # Post or summary can fail after acceptance has already been committed by the Desk.
             self.assertNotEqual(self.status_step('report', tmp, live, POST_EXIT='1')[0], 0)
             code, posts = self.status_step('report', tmp, live, GITHUB_STEP_SUMMARY=tmp)

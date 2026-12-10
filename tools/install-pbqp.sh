@@ -24,7 +24,7 @@ cat >"$TMP" <<'PBQP_WRAPPER_EOF'
 set -euo pipefail
 
 PBQP_HOME="${PBQP_HOME:-__HOME__}"
-PBQP_REPO="${PBQP_REPO:-__REPO__}"
+export PBQP_REPO="${PBQP_REPO:-__REPO__}"
 export PBQP_DESK_URL="${PBQP_DESK_URL:-__DESK_URL__}"
 
 usage() {
@@ -47,7 +47,7 @@ Anonymous read-only Desk queries (never allocate a lease):
 Proof workflow (delegates directly to $PBQP_HOME/tools/pbqp.sh):
   pbqp login
   pbqp list [--program P] [--level L]
-  pbqp next [--unit U | --proof-of U] [--hard] [--program P] [--level L] [--kind K] [--refute|--reduce] [--another] [--model M]
+  pbqp next [--unit U | --proof-of U] [--hard] [--program P] [--level L] [--kind K] [--refute|--reduce] [--another] [--model M] [--same-repo|--allow-no-fork]
   pbqp take UNIT [--refute|--reduce] [--another] [--model M]
   pbqp beat UNIT_OR_LEASE
   pbqp check UNIT [--refute|--reduce] [--allow-sorry]
@@ -105,7 +105,7 @@ case "$cmd" in
     fi
     ensure_clone
     bash "$PBQP_HOME/tools/pbqp.sh" setup
-    bash "$PBQP_HOME/tools/pbqp.sh" login
+    bash "$PBQP_HOME/tools/pbqp.sh" login --check-fork
     cat <<EOF
 
 Joined PEqualBQP (${PBQP_REPO}) at ${PBQP_HOME}

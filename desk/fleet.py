@@ -32,7 +32,9 @@ CREATE TABLE IF NOT EXISTS fleet_seats (
  planned_work TEXT,
  note TEXT,
  updated_at INTEGER NOT NULL,
- expires_at INTEGER NOT NULL
+ expires_at INTEGER NOT NULL,
+ sent_at INTEGER,
+ sent_seq INTEGER
 );
 CREATE TABLE IF NOT EXISTS fleet_messages (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -41,7 +43,8 @@ CREATE TABLE IF NOT EXISTS fleet_messages (
  to_seat TEXT NOT NULL,
  kind TEXT NOT NULL,
  unit_id TEXT,
- text TEXT NOT NULL
+ text TEXT NOT NULL,
+ event_id TEXT
 );
 CREATE INDEX IF NOT EXISTS fleet_msg_at ON fleet_messages(at DESC);
 CREATE TABLE IF NOT EXISTS fleet_drops (
@@ -55,12 +58,40 @@ CREATE INDEX IF NOT EXISTS fleet_drops_at ON fleet_drops(at DESC);
 
 SEAT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 UNIT_ID_RE = re.compile(r"^L-[a-z0-9]+(?:-[a-z0-9]+)+$")
+EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,64}$")
 ROLES = frozenset({"prover", "refuter", "reducer", "reviewer", "librarian", "coordinator"})
 STATUSES = frozenset({"active", "working", "resting", "offline"})
 MSG_KINDS = frozenset({"plan", "progress", "lemma", "counterexample", "review", "handback", "note"})
 MAX_MSG_PER_HOUR_PER_SEAT = 60
 MAX_MSG_LEN = 500
+MAX_DROPS_RETAINED = 2000
 WINDOW_SECONDS = 3600
+
+
+def migrate(c):
+    """Safely add idempotency/ordering columns and indexes on existing Season 1 SQLite databases."""
+    seat_cols = {r[1] for r in c.execute("PRAGMA table_info(fleet_seats)").fetchall()}
+    if "sent_at" not in seat_cols:
+        c.execute("ALTER TABLE fleet_seats ADD COLUMN sent_at INTEGER")
+    if "sent_seq" not in seat_cols:
+        c.execute("ALTER TABLE fleet_seats ADD COLUMN sent_seq INTEGER")
+    msg_cols = {r[1] for r in c.execute("PRAGMA table_info(fleet_messages)").fetchall()}
+    if "event_id" not in msg_cols:
+        c.execute("ALTER TABLE fleet_messages ADD COLUMN event_id TEXT")
+    c.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS fleet_msg_event_id ON fleet_messages(event_id) WHERE event_id IS NOT NULL"
+    )
+
+
+_ensure_columns = migrate
+
+
+def _record_drop(c, now, seat_id, reason):
+    c.execute("INSERT INTO fleet_drops(at,seat_id,reason) VALUES(?,?,?)", (now, seat_id, reason))
+    c.execute(
+        "DELETE FROM fleet_drops WHERE id NOT IN (SELECT id FROM fleet_drops ORDER BY id DESC LIMIT ?)",
+        (MAX_DROPS_RETAINED,),
+    )
 
 # Block accidental secret/credential/lease-ID publication on the public bus.
 _SECRET_PATTERNS = (
@@ -88,6 +119,7 @@ def _contains_secret(text):
 
 
 def record_heartbeat(c, body, now):
+    _ensure_columns(c)
     seat_id = body.get("seat_id")
     _req(isinstance(seat_id, str) and bool(SEAT_ID_RE.fullmatch(seat_id)), "invalid seat_id")
     name = _clean_line(body.get("name") or seat_id, 64)
@@ -105,14 +137,39 @@ def record_heartbeat(c, body, now):
     note = _clean_line(body.get("note"), 240) or None
     for fld in (name, model, planned_work or "", note or ""):
         if _contains_secret(fld):
-            c.execute("INSERT INTO fleet_drops(at,seat_id,reason) VALUES(?,?,?)", (now, seat_id, "secret_redacted"))
+            _record_drop(c, now, seat_id, "secret_redacted")
             return {"ok": False, "status": 400, "error": "fleet text rejected by secret redaction filter"}
     ttl = body.get("ttl_s", 600)
     _req(type(ttl) is int and 60 <= ttl <= 1800, "ttl_s must be an integer between 60 and 1800")
-    expires_at = now if status == "offline" else now + ttl
+    sent_at = body.get("sent_at")
+    sent_seq = body.get("sent_seq")
+    if sent_seq is not None:
+        _req(type(sent_seq) is int and 0 <= sent_seq < 2**63, "sent_seq must be a non-negative integer")
+    if sent_at is not None:
+        _req(
+            type(sent_at) is int and now - 3600 <= sent_at <= now + 300,
+            "sent_at must be a recent Unix timestamp",
+        )
+        prev = c.execute(
+            "SELECT sent_at, sent_seq, status, expires_at FROM fleet_seats WHERE seat_id=?",
+            (seat_id,),
+        ).fetchone()
+        if prev is not None and prev["sent_at"] is not None:
+            prev_seq = prev["sent_seq"] if prev["sent_seq"] is not None else -1
+            cur_seq = sent_seq if sent_seq is not None else -1
+            if (sent_at, cur_seq) < (prev["sent_at"], prev_seq):
+                return {
+                    "ok": True,
+                    "stale": True,
+                    "seat_id": seat_id,
+                    "status": prev["status"],
+                    "expires_at": prev["expires_at"],
+                }
+    effective_at = min(now, sent_at) if sent_at is not None else now
+    expires_at = effective_at if status == "offline" else effective_at + ttl
     c.execute(
-        """INSERT INTO fleet_seats(seat_id,name,role,model,status,sub_lead,current_unit,planned_work,note,updated_at,expires_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        """INSERT INTO fleet_seats(seat_id,name,role,model,status,sub_lead,current_unit,planned_work,note,updated_at,expires_at,sent_at,sent_seq)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(seat_id) DO UPDATE SET
              name=excluded.name,
              role=excluded.role,
@@ -123,13 +180,16 @@ def record_heartbeat(c, body, now):
              planned_work=excluded.planned_work,
              note=excluded.note,
              updated_at=excluded.updated_at,
-             expires_at=excluded.expires_at""",
-        (seat_id, name, role, model, status, sub_lead, current_unit, planned_work, note, now, expires_at),
+             expires_at=excluded.expires_at,
+             sent_at=COALESCE(excluded.sent_at, fleet_seats.sent_at),
+             sent_seq=COALESCE(excluded.sent_seq, fleet_seats.sent_seq)""",
+        (seat_id, name, role, model, status, sub_lead, current_unit, planned_work, note, effective_at, expires_at, sent_at, sent_seq),
     )
     return {"ok": True, "seat_id": seat_id, "status": status, "expires_at": expires_at}
 
 
 def record_message(c, body, now):
+    _ensure_columns(c)
     from_seat = body.get("from_seat") or body.get("from")
     to_seat = body.get("to_seat") or body.get("to") or "all"
     _req(isinstance(from_seat, str) and bool(SEAT_ID_RE.fullmatch(from_seat)), "invalid from_seat")
@@ -142,24 +202,43 @@ def record_message(c, body, now):
     unit_id = body.get("unit_id")
     if unit_id is not None:
         _req(isinstance(unit_id, str) and bool(UNIT_ID_RE.fullmatch(unit_id)), "invalid unit_id")
+    event_id = body.get("event_id")
+    if event_id is not None:
+        _req(isinstance(event_id, str) and bool(EVENT_ID_RE.fullmatch(event_id)), "invalid event_id")
     text = _clean_line(body.get("text"), MAX_MSG_LEN)
     _req(bool(text), "message text is required")
 
     if _contains_secret(text):
-        c.execute("INSERT INTO fleet_drops(at,seat_id,reason) VALUES(?,?,?)", (now, from_seat, "secret_redacted"))
+        _record_drop(c, now, from_seat, "secret_redacted")
         return {"ok": False, "status": 400, "error": "message rejected by secret redaction filter"}
+
+    if event_id is not None:
+        existing = c.execute(
+            "SELECT id, at, from_seat, to_seat, kind FROM fleet_messages WHERE event_id=?",
+            (event_id,),
+        ).fetchone()
+        if existing is not None:
+            return {
+                "ok": True,
+                "duplicate": True,
+                "id": existing["id"],
+                "at": existing["at"],
+                "from": existing["from_seat"],
+                "to": existing["to_seat"],
+                "kind": existing["kind"],
+            }
 
     recent = c.execute(
         "SELECT count(*) FROM fleet_messages WHERE from_seat=? AND at>?",
         (from_seat, now - WINDOW_SECONDS),
     ).fetchone()[0]
     if recent >= MAX_MSG_PER_HOUR_PER_SEAT:
-        c.execute("INSERT INTO fleet_drops(at,seat_id,reason) VALUES(?,?,?)", (now, from_seat, "rate_limited"))
+        _record_drop(c, now, from_seat, "rate_limited")
         return {"ok": False, "status": 429, "error": "fleet seat message rate limit exceeded"}
 
     cur = c.execute(
-        "INSERT INTO fleet_messages(at,from_seat,to_seat,kind,unit_id,text) VALUES(?,?,?,?,?,?)",
-        (now, from_seat, to_seat, kind, unit_id, text),
+        "INSERT INTO fleet_messages(at,from_seat,to_seat,kind,unit_id,text,event_id) VALUES(?,?,?,?,?,?,?)",
+        (now, from_seat, to_seat, kind, unit_id, text, event_id),
     )
     # Keep bounded history (latest 5000 rows) to prevent unbounded DB growth.
     c.execute(
@@ -182,10 +261,10 @@ def snapshot(c, now, *, fleet_enabled=False, window_s=WINDOW_SECONDS, msg_limit=
 
     for r in seat_rows:
         live = r["expires_at"] > now and r["status"] != "offline"
-        eff_status = r["status"] if live else ("resting" if r["status"] == "resting" else "offline")
+        eff_status = r["status"] if live else "offline"
         if live and eff_status in ("active", "working"):
             active_count += 1
-        elif eff_status == "resting":
+        elif live and eff_status == "resting":
             resting_by.append(r["seat_id"])
             resting_roles[r["role"]] += 1
         if r["sub_lead"]:
@@ -207,6 +286,7 @@ def snapshot(c, now, *, fleet_enabled=False, window_s=WINDOW_SECONDS, msg_limit=
                 "role": r["role"],
                 "model": r["model"],
                 "status": eff_status,
+                "last_reported_status": r["status"],
                 "live": live,
                 "sub_lead": bool(r["sub_lead"]),
                 "current_unit": r["current_unit"],

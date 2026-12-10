@@ -89,6 +89,8 @@ jobs:
       LAKE_ARTIFACT_CACHE: 'false'
     outputs:
       rejected: ${{ steps.prepare.outputs.code == '1' || steps.prebuild.outputs.code == '1' || steps.kernel.outputs.code == '1' }}
+      bind: ${{ steps.kernel.outputs.bind }}
+      verdict_mode: ${{ steps.kernel.outputs.verdict_mode }}
       accepted: ${{ steps.kernel.outputs.code == '0' }}
       reduction: ${{ steps.kernel.outputs.reduction }}
       environment: ${{ steps.kernel.outputs.environment }}
@@ -106,14 +108,13 @@ jobs:
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
-          DESK_ENABLED: ${{ vars.PBQP_DESK_URL != '' }}
           PBQP_DESK_URL: ${{ vars.PBQP_DESK_URL }}
         run: |
           mkdir -m 700 "$RUNNER_TEMP/intake"
           code=0
           python3 -I .github/scripts/proof_pr.py prepare "$RUNNER_TEMP/intake" "$BASE" "$HEAD" || code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          [[ $code == 0 && $DESK_ENABLED == true ]] || exit "$code"
+          [[ $code == 0 ]] || exit "$code"
           jq -er '"unit=\(.unit)", "path=\(.path)", "sha256=\(.sha256)"' "$RUNNER_TEMP/intake/input.json" >> "$GITHUB_OUTPUT"
           digest=$(sha256sum < "$RUNNER_TEMP/intake/statement")
           echo "statement_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
@@ -131,11 +132,18 @@ jobs:
           exit "$code"
       - name: Judge the one submitted module
         id: kernel
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          PROOF_PATH: ${{ steps.prepare.outputs.path }}
+          PROOF_SHA256: ${{ steps.prepare.outputs.sha256 }}
         timeout-minutes: 65
         run: |
           code=0
           bash .github/scripts/hosted-kernel.sh judge || code=$?
           if [[ $code == 0 ]]; then
+            bind=$(python3 -I .github/scripts/land_proof.py bind)
+            echo "bind=$bind" >> "$GITHUB_OUTPUT"
+            printf 'verdict_mode=%s\n' "$(<"$RUNNER_TEMP/intake/verdict-mode")" >> "$GITHUB_OUTPUT"
             printf 'environment=%s\n' "$(<"$RUNNER_TEMP/intake/environment")" >> "$GITHUB_OUTPUT"
           fi
           if [[ $code == 0 && -f $RUNNER_TEMP/intake/reduction.json ]]; then
@@ -153,13 +161,15 @@ jobs:
       pull-requests: read
       statuses: write
     steps:
-      - name: Attach the verdict to the submitted commit
+      - name: Proof ticket ${{ needs.judge.outputs.bind }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           TARGET: ${{ github.event.repository.default_branch }}
           RESULT: ${{ needs.judge.result }}
           ACCEPTED: ${{ needs.judge.outputs.accepted }}
+          PROOF_PATH: ${{ needs.judge.outputs.path }}
+          PROOF_SHA256: ${{ needs.judge.outputs.sha256 }}
           REJECTED: ${{ needs.judge.outputs.rejected }}
           DESK_ENABLED: ${{ vars.PBQP_DESK_URL != '' }}
           DELIVERY: ${{ needs.desk-accepted.result }}
@@ -167,10 +177,16 @@ jobs:
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
           jq -e --arg base "$BASE" --arg head "$HEAD" --arg target "$TARGET" \
             '.state == "open" and .base.ref == $target and .base.sha == $base and .head.sha == $head' <<< "$pr" >/dev/null || exit 0
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           state=error; description='FAULT · verification did not finish'
           if [[ $RESULT == success && $ACCEPTED == true ]]; then
             if [[ $DESK_ENABLED == false || $DELIVERY == success ]]; then
-              state=success; description='ACCEPTED · Lean kernel and source manifest verified'
+              [[ -n "$PROOF_PATH" && "$PROOF_SHA256" =~ ^[a-f0-9]{64}$ ]]
+              digest=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' "${GITHUB_REPOSITORY,,}" "$PR" "$BASE" "$HEAD" "$PROOF_PATH" "$PROOF_SHA256" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | sha256sum)
+              bind="${digest:0:32}"
+              state=success
+              description="ACCEPTED · pr=#$PR · a=$GITHUB_RUN_ATTEMPT · bind=$bind"
+              url="$url/attempts/$GITHUB_RUN_ATTEMPT"
             else
               description='FAULT · Desk acceptance was not confirmed; see the receipt job'
             fi
@@ -178,7 +194,7 @@ jobs:
             state=failure; description='REJECTED · see the file or kernel verdict in the run'
           fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$state" -f context="$STATUS_CONTEXT" \
-            -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+            -f description="$description" -f target_url="$url" --silent
           echo "$description" >> "$GITHUB_STEP_SUMMARY"
           [[ $state == success ]]
 
@@ -201,7 +217,7 @@ jobs:
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           marker="<!-- pbqp-verdict-$GITHUB_RUN_ID -->"
           state=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$HEAD/statuses?per_page=100" |
-            jq -r --arg url "$run_url" --arg ctx "$STATUS_CONTEXT" '[.[][] | select(.context==$ctx and .target_url==$url and .creator.login=="github-actions[bot]")][0].state // ""')
+            jq -r --arg url "$run_url" --arg attempt "$run_url/attempts/$GITHUB_RUN_ATTEMPT" --arg ctx "$STATUS_CONTEXT" '[.[][] | select(.context==$ctx and (.target_url==$url or .target_url==$attempt) and .creator.login=="github-actions[bot]")][0].state // ""')
           case "$state" in success) verdict=ACCEPTED ;; failure) verdict=REJECTED ;; error) verdict=FAULT ;; *) exit 0 ;; esac
           comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
           id=$(gh api --paginate --slurp "$comments?per_page=100" |
@@ -248,6 +264,7 @@ jobs:
           REDUCTION_JSON: ${{ needs.judge.outputs.reduction }}
           PROOF_ENVIRONMENT: ${{ needs.judge.outputs.environment }}
           ANSWER_JSON: ${{ needs.judge.outputs.answer }}
+          VERDICT_MODE: ${{ needs.judge.outputs.verdict_mode }}
           REQUIRE_REDUCTION: 'true'
         run: python3 -I .github/scripts/desk_receipt.py accepted
 

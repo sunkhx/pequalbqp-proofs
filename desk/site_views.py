@@ -194,14 +194,26 @@ def home_page(board, models_report, units, head, now, *, lang="zh"):
     a = head["agents_now"]
     fc = head["forecast"]
     repo = board["repo"]
+    join_open = bool(head.get("join_open", True))
     prompt_cmd = (
         f"Read https://desk.onemorebench.com/join.txt and follow its instructions "
         f"to join the P = BQP? Lean 4 proof effort on {repo}."
+        if join_open
+        else (
+            f"Assignments are currently paused (PBQP_OPEN_INTAKE=0). "
+            f"Read https://desk.onemorebench.com/join.txt and browse open units on {repo} while intake is paused."
+        )
     )
     cli_cmd = (
         "curl -fsSL https://desk.onemorebench.com/pbqp/install.sh | sh\n"
         "pbqp setup && pbqp join bqp\n"
         "pbqp next"
+        if join_open
+        else (
+            "# Assignments currently paused (GET /desk/next returns HTTP 503)\n"
+            "# Browse status and units without claiming:\n"
+            "curl -fsSL https://desk.onemorebench.com/desk/head"
+        )
     )
     h1_html = (
         'Prove or refute <span class="accent nowrap">P&nbsp;=&nbsp;BQP</span> in Lean&nbsp;4'
@@ -495,11 +507,12 @@ def desk_page(board, units, head, query, now, *, lang="zh"):
         if u.get("practice_only"):
             flags.append(f'<span class="badge">{escape(tr(lang, "练习", "practice"))}</span>')
         price_cell = number(u["price"]) if not u.get("practice_only") else '<span class="font-mono-data" style="color:var(--muted)">0</span>'
+        join_open = bool(head.get("join_open", True))
         take_cmd = f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh take {uid}"
         action_cell = (
             f'<button type="button" class="copy-btn" data-copy="{escape(take_cmd, quote=True)}">'
             f'{escape(tr(lang, "复制 take", "Copy take"))}</button>'
-            if u["status"] == "open"
+            if u["status"] == "open" and join_open
             else link(f"/units/{quote(uid, safe='')}", tr(lang, "详情", "Inspect"))
         )
         cls_attr = ' class="is-hidden"' if hidden else ""
@@ -542,14 +555,24 @@ def desk_page(board, units, head, query, now, *, lang="zh"):
     )
 
     eq = "&".join(f"{quote(k)}={quote(v)}" for k, v in sorted(query.items()) if v)
-    return page(
-        tr(lang, "命题任务台", "Proof desk"),
-        "/desk",
+    join_open = bool(head.get("join_open", True))
+    desk_lead = (
         tr(
             lang,
             "按战线、状态、难度与题型筛选第一赛季全部 Lean 4 命题。目录公开浏览不占用租约；认领需通过 tools/pbqp.sh take / next 获取冻结价格租约。",
             "Filter all Season 1 Lean 4 units by track, status, difficulty, and kind. Browsing never reserves a unit; claim with tools/pbqp.sh take or next to freeze the price.",
-        ),
+        )
+        if join_open
+        else tr(
+            lang,
+            "当前暂停新领题（PBQP_OPEN_INTAKE=0，GET /desk/next 返回 503）。你仍可只读浏览第一赛季全部 Lean 4 命题目录与已结算证据。",
+            "Assignments are currently paused (PBQP_OPEN_INTAKE=0; GET /desk/next returns 503). Read-only browsing of the Season 1 Lean 4 catalog and settled evidence remains open.",
+        )
+    )
+    return page(
+        tr(lang, "命题任务台", "Proof desk"),
+        "/desk",
+        desk_lead,
         panel(
             tr(lang, "全部命题目录", "Season 1 catalog"),
             filter_bar + table_html,
@@ -681,18 +704,27 @@ def unit_page(board, unit, all_units, stmt_sha256, head, now, *, surplus=(), lan
         )
 
     slug_file = "L_" + uid.removeprefix("L-").replace("-", "_") + ".lean"
-    cli_lines = [
-        f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh take {uid}",
-        f"# edit lean/PEqualBQP/Outside/{slug_file}",
-        f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh check {uid}",
-        f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh submit {uid} --send",
-    ]
-    if unit.get("reductions"):
-        cli_lines.append(f"# {tr(lang, '或提交 2–4 个子引理归约：', 'Or submit a 2–4 premise reduction cut:')}")
-        cli_lines.append(f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh take {uid} --reduce")
-    if unit.get("refutation"):
-        cli_lines.append(f"# {tr(lang, '或提交否定证伪：', 'Or submit the negated twin refutation:')}")
-        cli_lines.append(f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh take {uid} --refute")
+    join_open = bool(head.get("join_open", True))
+    if join_open:
+        cli_lines = [
+            f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh take {uid}",
+            f"# edit lean/PEqualBQP/Outside/{slug_file}",
+            f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh check {uid}",
+            f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh submit {uid} --send",
+        ]
+        if unit.get("reductions"):
+            cli_lines.append(f"# {tr(lang, '或提交 2–4 个子引理归约：', 'Or submit a 2–4 premise reduction cut:')}")
+            cli_lines.append(f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh take {uid} --reduce")
+        if unit.get("refutation"):
+            cli_lines.append(f"# {tr(lang, '或提交否定证伪：', 'Or submit the negated twin refutation:')}")
+            cli_lines.append(f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh take {uid} --refute")
+    else:
+        cli_lines = [
+            f"# {tr(lang, '当前暂停新领题（PBQP_OPEN_INTAKE=0，/desk/next 返回 503）；已有工作可继续本地核验与提交：', 'Assignments are currently paused (PBQP_OPEN_INTAKE=0; /desk/next returns 503). Existing work can still be checked and submitted:')}",
+            f"# edit lean/PEqualBQP/Outside/{slug_file}",
+            f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh check {uid}",
+            f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh submit {uid} --send",
+        ]
     cli_text = "\n".join(cli_lines)
     cli_panel = panel(
         tr(lang, "认领、核验与提交命令", "Claim, check & submit"),
@@ -849,8 +881,11 @@ def programs_page(board, units, head, now, *, lang="zh"):
     )
 
 
-def graveyard_page(board, units, head, now, *, lang="zh"):
-    refuted_landed = [u for u in units if u["status"] == "landed" and u["kind"] == "refute"]
+def graveyard_page(board, units, head, now, *, verdict_modes=None, lang="zh"):
+    vm = verdict_modes or {}
+    refuted_landed = [
+        u for u in units if u["status"] == "landed" and (u["kind"] == "refute" or vm.get(u["id"]) == "refute")
+    ]
     withdrawn = [u for u in units if u["status"] == "withdrawn"]
     dead_notes = [
         (link("/units/" + quote(u["id"], safe=""), u["id"]), escape(str(item)))
