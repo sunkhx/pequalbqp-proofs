@@ -121,50 +121,10 @@ case "$cmd" in
     fi
     ensure_clone
     # Fast preflight BEFORE slow Lean/Mathlib setup and GitHub Device Flow login so
-    # first-time external contributors see exact gh / fork remote steps up front.
+    # first-time external contributors verify gh auth and fork ancestry up front via
+    # the canonical tools/desk_client.py check_fork() validator.
     if [ "$same_repo" -eq 0 ] && [ "$allow_no_fork" -eq 0 ]; then
-      if ! command -v gh >/dev/null 2>&1; then
-        echo "Prerequisite missing: install GitHub CLI (gh) and run 'gh auth login' before 'pbqp join bqp'." >&2
-        exit 1
-      fi
-      gh_user="$(gh api --hostname github.com user --jq .login 2>/dev/null || true)"
-      if [ -z "$gh_user" ]; then
-        echo "Prerequisite missing: authenticate GitHub CLI first ('gh auth login'), then rerun 'pbqp join bqp'." >&2
-        exit 1
-      fi
-      if ! python3 - "$PBQP_HOME" "$PBQP_REPO" "$gh_user" <<'PY'
-import subprocess, sys
-home, repo, user = sys.argv[1:4]
-repo_l, user_l = repo.lower(), user.lower()
-raw = subprocess.check_output(["git", "-C", home, "remote", "-v"], text=True)
-remotes = set()
-for line in raw.splitlines():
-    parts = line.split()
-    if len(parts) < 2:
-        continue
-    url = parts[1].removesuffix(".git")
-    for prefix in ("https://github.com/", "ssh://git@github.com/", "git@github.com:"):
-        if url.startswith(prefix):
-            slug = url[len(prefix):].strip("/").lower()
-            if slug.count("/") == 1:
-                remotes.add(slug)
-forks = [r for r in remotes if r.split("/")[0] == user_l and r != repo_l]
-sys.exit(0 if len(forks) == 1 else 1)
-PY
-      then
-        repo_name="${PBQP_REPO#*/}"
-        repo_owner="${PBQP_REPO%%/*}"
-        if [ "$(printf '%s' "$gh_user" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$repo_owner" | tr '[:upper:]' '[:lower:]')" ]; then
-          echo "Maintainer account (${gh_user}) detected; rerun with: pbqp join bqp --same-repo" >&2
-        elif gh api --hostname github.com "repos/${gh_user}/${repo_name}" --jq '.fork' 2>/dev/null | grep -qx 'true'; then
-          echo "Found your existing GitHub fork (${gh_user}/${repo_name}), but it is not yet configured as a git remote in ${PBQP_HOME}." >&2
-          echo "Add it once, then rerun 'pbqp join bqp':" >&2
-          echo "  git -C \"${PBQP_HOME}\" remote add fork https://github.com/${gh_user}/${repo_name}.git" >&2
-        else
-          echo "Before running slow Lean setup, create your personal GitHub fork and add it as a remote (we never create forks without your action):" >&2
-          echo "  cd \"${PBQP_HOME}\" && gh repo fork \"${PBQP_REPO}\" --remote --remote-name fork" >&2
-          echo "Then rerun: pbqp join bqp" >&2
-        fi
+      if ! bash "$PBQP_HOME/tools/pbqp.sh" check-fork; then
         exit 1
       fi
     fi
@@ -176,15 +136,23 @@ PY
     else
       bash "$PBQP_HOME/tools/pbqp.sh" login --check-fork
     fi
+    next_flag=""
+    submit_flag=""
+    if [ "$same_repo" -eq 1 ]; then
+      next_flag=" --same-repo"
+      submit_flag=" --same-repo"
+    elif [ "$allow_no_fork" -eq 1 ]; then
+      next_flag=" --allow-no-fork"
+    fi
     cat <<EOF
 
 Joined PEqualBQP (${PBQP_REPO}) at ${PBQP_HOME}
 Desk: ${PBQP_DESK_URL}
 Next steps:
-  pbqp next              # reserve an open unit (set PBQP_MODEL to self-report your model)
+  pbqp next${next_flag}              # reserve an open unit (set PBQP_MODEL to self-report your model)
   pbqp beat <UNIT>       # renew lease every ~5 minutes (20m expiry)
   pbqp check <UNIT>      # verify Lean 4 statement & proof locally
-  pbqp submit <UNIT> --send
+  pbqp submit <UNIT> --send${submit_flag}
   pbqp handback <UNIT> <REASON>
 EOF
     ;;
@@ -256,7 +224,7 @@ PY
     ensure_clone
     exec bash "$PBQP_HOME/tools/pbqp.sh" release "$@"
     ;;
-  login|list|next|take|value|search|tidy|check|submit|lease|beat|release|leaderboard|profile)
+  login|check-fork|list|next|take|value|search|tidy|check|submit|lease|beat|release|leaderboard|profile)
     ensure_clone
     exec bash "$PBQP_HOME/tools/pbqp.sh" "$cmd" "$@"
     ;;

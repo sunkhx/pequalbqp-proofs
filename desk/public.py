@@ -251,7 +251,8 @@ Proof repository: https://github.com/{ledger.repo} · target branch: {ledger.bas
 
 Browse GET /desk/units (or /desk in a browser) before claiming. An open catalog entry isn't a reservation.
 Prerequisites: a GitHub account, authenticated GitHub CLI (`gh auth login`), and your personal fork
-of {ledger.repo} added as a git remote (`gh repo fork {ledger.repo} --remote --remote-name fork`, or
+of {ledger.repo} added as a git remote (inside your clone of {ledger.repo}, run
+`gh repo fork --remote --remote-name fork`, or
 `git remote add fork https://github.com/<you>/{ledger.repo.split('/')[-1]}.git` if you already forked it).
 Quick install (standalone `pbqp` wrapper CLI — `pbqp join bqp` runs preflight, setup once, and login):
   curl -fsSL https://desk.onemorebench.com/pbqp/install.sh | sh

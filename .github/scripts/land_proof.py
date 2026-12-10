@@ -232,7 +232,8 @@ def evaluate_pr(gh, repo, branch, base_tip, number, *, desk_enabled):
     if (
         state == "success"
         and run.get("conclusion") == "success"
-        and pr.get("mergeable_state") == "clean"
+        and pr.get("mergeable") is not False
+        and pr.get("mergeable_state") in ("clean", "unstable")
         and base_sha == base_tip
     ):
         if not attempt_url or attempt_url != run.get("run_attempt"):

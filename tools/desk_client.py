@@ -801,7 +801,7 @@ def _fork_help(repo, user=None):
     login = user or '<your-github-login>'
     if user and user.lower() == repo.split('/')[0].lower():
         return ('Configure one GitHub remote for your own fork of the assigned repository. '
-                'Repository owners can instead run pbqp next --same-repo and pbqp submit UNIT --send --same-repo.')
+                'Repository owners can instead run pbqp join bqp --same-repo, pbqp next --same-repo, and pbqp submit UNIT --send --same-repo.')
     return ('Configure one GitHub remote for your own fork of the assigned repository.\n'
             f'  cd {shlex.quote(str(ROOT))}\n'
             '  gh repo fork --remote --remote-name fork\n'
@@ -1001,6 +1001,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog='tools/pbqp.sh')
     sub = parser.add_subparsers(dest='cmd', required=True)
     sub.add_parser('login').add_argument('--check-fork', action='store_true', help='check the signed-in contributor’s fork')
+    sub.add_parser('check-fork', help='verify gh authentication and personal fork remote ancestry')
     sub.add_parser('leaderboard')
     profile = sub.add_parser('profile', description='Publish or clear your own optional attribution. Old public copies may remain.')
     profile.add_argument('service', choices=('x', 'linkedin'))
@@ -1051,6 +1052,8 @@ def main(argv=None):
         for mode in ('refute', 'reduce'):
             modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode)
     args = parser.parse_args(argv)
+    if args.cmd == 'check-fork':
+        return check_fork()
     url = os.environ.get('PBQP_DESK_URL')
     if getattr(args, 'kind', None) == 'cut':
         if args.mode not in (None, 'reduce'):

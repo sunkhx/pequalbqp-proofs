@@ -53,7 +53,7 @@ def candidate(c, gh, repo, branch, season_start, item):
     if not status or status["creator"]["login"] != "github-actions[bot]":
         return None
     url = re.fullmatch(
-        re.escape(f"https://github.com/{repo}/actions/runs/") + r"([1-9][0-9]*)",
+        re.escape(f"https://github.com/{repo}/actions/runs/") + r"([1-9][0-9]*)(?:/attempts/[1-9][0-9]*)?",
         status.get("target_url") or "",
     )
     if not url:
@@ -64,7 +64,11 @@ def candidate(c, gh, repo, branch, season_start, item):
         (number, head, base),
     ).fetchone():
         return None
-    if status["state"] == "success" and pr.get("mergeable_state") == "clean":
+    if (
+        status["state"] == "success"
+        and pr.get("mergeable") is not False
+        and pr.get("mergeable_state") in ("clean", "unstable")
+    ):
         proof = c.execute(
             "SELECT payload FROM receipts WHERE pr=? AND head=? AND base=? AND kind='accepted'",
             (number, head, base),

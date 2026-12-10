@@ -38,6 +38,7 @@ class FakeGitHub:
             "state": "open",
             "draft": False,
             "changed_files": 1,
+            "mergeable": True,
             "mergeable_state": "clean",
             "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
             "head": {"sha": HEAD},
@@ -160,6 +161,28 @@ class LandProofTests(unittest.TestCase):
         plan = land_proof.select_action(gh, REPO, desk_enabled=True)
         self.assertEqual(plan["action"], "merge")
         self.assertEqual(plan["path"], red)
+
+    def test_select_accepts_unstable_when_required_kernel_passed(self):
+        # First-time external fork PRs trigger non-required `pull_request` workflows as
+        # `action_required`, which yields `mergeable=True, mergeable_state="unstable"` even
+        # when the required Lean kernel ticket passed and branch protection allows merge.
+        gh = FakeGitHub()
+        gh.pr["mergeable"] = True
+        gh.pr["mergeable_state"] = "unstable"
+        plan = land_proof.select_action(gh, REPO, desk_enabled=True)
+        self.assertEqual(plan["action"], "merge")
+        self.assertEqual(plan["pr"], 7)
+
+        # Unmergeable or blocked/dirty/unknown PRs must still be rejected.
+        for bad in (
+            {"mergeable": False, "mergeable_state": "unstable"},
+            {"mergeable": False, "mergeable_state": "dirty"},
+            {"mergeable": True, "mergeable_state": "blocked"},
+            {"mergeable": None, "mergeable_state": "unknown"},
+        ):
+            gh_bad = FakeGitHub()
+            gh_bad.pr.update(bad)
+            self.assertEqual(land_proof.select_action(gh_bad, REPO, desk_enabled=True), {"action": "none"})
 
     def test_select_requires_desk_accepted_when_desk_enabled(self):
         gh = FakeGitHub()

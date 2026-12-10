@@ -45,30 +45,48 @@ class BudgetLedger:
         return datetime.fromtimestamp(int(self.clock()), timezone.utc).strftime("%Y-%m-%d")
 
     @staticmethod
-    def _validate_loaded_ledger(data):
-        if not isinstance(data, dict):
-            raise ValueError("budget ledger root must be a JSON object")
-        date_val = data.get("date")
+    def _validate_utc_date(date_val, label):
         if not isinstance(date_val, str) or not _DATE_RE.fullmatch(date_val):
-            raise ValueError("budget ledger missing valid YYYY-MM-DD 'date'")
+            raise ValueError(f"budget ledger invalid YYYY-MM-DD {label}")
+        try:
+            parsed = datetime.strptime(date_val, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"budget ledger invalid calendar date {label}: {date_val!r}") from exc
+        if parsed.strftime("%Y-%m-%d") != date_val:
+            raise ValueError(f"budget ledger non-canonical calendar date {label}: {date_val!r}")
+
+    @staticmethod
+    def _validate_counters(entry, label):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{label} must be a JSON object")
         for key in ("calls", "input_tokens", "output_tokens"):
-            val = data.get(key)
+            val = entry.get(key)
             if type(val) is not int or val < 0:
-                raise ValueError(f"budget ledger field '{key}' must be a non-negative integer")
-        usd = data.get("usd")
-        if (
-            not isinstance(usd, (int, float))
-            or type(usd) is bool
-            or not math.isfinite(usd)
-            or usd < 0
-        ):
-            raise ValueError("budget ledger field 'usd' must be a finite non-negative number")
+                raise ValueError(f"{label} field '{key}' must be a non-negative integer")
+        usd = entry.get("usd")
+        if not isinstance(usd, (int, float)) or type(usd) is bool:
+            raise ValueError(f"{label} field 'usd' must be a finite non-negative number")
+        try:
+            usd_f = float(usd)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"{label} field 'usd' is out of float range") from exc
+        if not math.isfinite(usd_f) or usd_f < 0.0:
+            raise ValueError(f"{label} field 'usd' must be a finite non-negative number")
+
+    @classmethod
+    def _validate_loaded_ledger(cls, data):
+        cls._validate_counters(data, "budget ledger")
+        cls._validate_utc_date(data.get("date"), "'date'")
         rested = data.get("rested_seats", [])
         if not isinstance(rested, list) or not all(isinstance(s, str) for s in rested):
             raise ValueError("budget ledger field 'rested_seats' must be a list of strings")
         hist = data.get("history")
-        if hist is not None and not isinstance(hist, dict):
-            raise ValueError("budget ledger field 'history' must be an object when present")
+        if hist is not None:
+            if not isinstance(hist, dict):
+                raise ValueError("budget ledger field 'history' must be an object when present")
+            for hday, entry in hist.items():
+                cls._validate_utc_date(hday, f"history key {hday!r}")
+                cls._validate_counters(entry, f"budget ledger history[{hday!r}]")
 
     def load(self):
         day = self._today()
@@ -78,7 +96,7 @@ class BudgetLedger:
                 raw = self.path.read_text(encoding="utf-8")
                 data = json.loads(raw)
                 self._validate_loaded_ledger(data)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
                 raise BudgetCorruptedError(
                     f"budget ledger {self.path} is corrupted or unreadable ({type(exc).__name__}: {exc}); "
                     "pausing paid calls without overwriting existing ledger"

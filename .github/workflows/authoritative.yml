@@ -215,13 +215,16 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          attempt_url="$run_url/attempts/$GITHUB_RUN_ATTEMPT"
           marker="<!-- pbqp-verdict-$GITHUB_RUN_ID -->"
-          state=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$HEAD/statuses?per_page=100" |
-            jq -r --arg url "$run_url" --arg attempt "$run_url/attempts/$GITHUB_RUN_ATTEMPT" --arg ctx "$STATUS_CONTEXT" '[.[][] | select(.context==$ctx and (.target_url==$url or .target_url==$attempt) and .creator.login=="github-actions[bot]")][0].state // ""')
+          status_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$HEAD/statuses?per_page=100" |
+            jq -c --arg url "$run_url" --arg attempt "$attempt_url" --arg ctx "$STATUS_CONTEXT" 'first(.[][] | select(.context==$ctx and (.target_url==$url or .target_url==$attempt) and .creator.login=="github-actions[bot]")) // {}')
+          state=$(jq -r '.state // ""' <<< "$status_json")
+          desc=$(jq -r '.description // ""' <<< "$status_json")
           case "$state" in
             success)
               verdict=ACCEPTED
-              note="Next: eligible single-file PRs on the current \`main\` base auto-merge via \`land-proof\`. If this branch falls behind \`main\`, rebase linearly onto \`main\` (\`git fetch upstream main && git rebase upstream/main\`) or rerun \`pbqp submit <UNIT> --send\` to re-verify and land (note: GitHub's merge-style Update branch only preserves intake history across proof-only base updates). Unleased PRs settle with 0 proof points and full public attribution."
+              note="Next: eligible single-file PRs on the current \`main\` base auto-merge via \`land-proof\`. If \`main\` advances only with unrelated proof additions, rerun \`pbqp submit <UNIT> --send\` to fast-forward refresh and preserve your lease; if \`main\` received maintenance changes outside \`Outside/\`, rebuild a clean linear proof commit on top of current \`main\` (\`git fetch upstream main && git rebase upstream/main && git push --force-with-lease\`) and re-verify (do not use GitHub's merge-style Update branch after maintenance commits). Unleased PRs settle with 0 proof points and full public attribution."
               ;;
             failure)
               verdict=REJECTED
@@ -229,14 +232,18 @@ jobs:
               ;;
             error)
               verdict=FAULT
-              note="Checker infrastructure error; rerun this workflow once runners recover."
+              if [[ "$desc" == *"Desk acceptance"* ]]; then
+                note="Kernel verification passed, but Desk intake confirmation failed (inspect the \`desk-accepted\` job in [this attempt]($attempt_url)). If it rejected a merge-commit or maintenance-base refresh, do not merely rerun: rebuild a clean linear proof commit on top of current \`main\` (\`git fetch upstream main && git rebase upstream/main && git push --force-with-lease\`) so the PR adds only your proof file, then let verification run again."
+              else
+                note="Checker infrastructure error (see [this attempt]($attempt_url)); rerun this workflow once runners recover."
+              fi
               ;;
             *) exit 0 ;;
           esac
           comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
           id=$(gh api --paginate --slurp "$comments?per_page=100" |
             jq -r --arg marker "$marker" 'first(.[][] | select(.user.login=="github-actions[bot]" and (.body|startswith($marker))).id) // ""')
-          body=$(printf '%s\n**%s** · `%s` · [kernel run](%s)\n\n%s' "$marker" "$verdict" "$HEAD" "$run_url" "$note")
+          body=$(printf '%s\n**%s** · `%s` · [kernel run](%s)\n\n%s' "$marker" "$verdict" "$HEAD" "$attempt_url" "$note")
           if [[ -n $id ]]; then
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" --silent
           else
