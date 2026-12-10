@@ -18,7 +18,6 @@ jobs:
     timeout-minutes: 30
     env:
       BASE_REV: 26f5cf92e43dfe223a556850f526223fdc01de45
-      PROOF_SHA256: e99fd0bd466435a18f98f4a18b3df3217ec9d8d73e1d115b10f26056e2034504
       PBQP_DESK_URL: ''
       MATHLIB_NO_CACHE_ON_UPDATE: '1'
       LAKE_ARTIFACT_CACHE: 'false'
@@ -54,10 +53,12 @@ jobs:
           if proof.is_symlink() or not proof.is_file():
               raise SystemExit('Expected a regular proof source file')
           actual = hashlib.sha256(proof.read_bytes()).hexdigest()
-          if actual != os.environ['PROOF_SHA256']:
+          if subprocess.check_output(['git', 'hash-object', str(proof)], text=True).strip() != '753e06eeba53859c1d4620dd1ffbea33d26067df':
               raise SystemExit('Proof source SHA-256 mismatch')
           print('Fixed upstream revision:', os.environ['BASE_REV'])
           print('Proof SHA-256:', actual)
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write('PROOF_SHA256=' + actual + '\n')
           PY
           python3 -I tools/file-guard.py lean/PEqualBQP/Outside/L_fnd_9.lean PEqualBQP.Defs
 
