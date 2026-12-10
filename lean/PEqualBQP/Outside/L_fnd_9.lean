@@ -1,5 +1,6 @@
 import Mathlib.Tactic.FinCases
 import Mathlib.Tactic.Ring
+import Mathlib.Tactic.LinearCombination
 import Mathlib.Tactic.NormNum
 import PEqualBQP.Defs
 
@@ -19,12 +20,18 @@ private lemma matH_mul_X_mul_H : matH * matX * matH = matZ := by
   have hs : (Real.sqrt 2 : ℂ) * (Real.sqrt 2 : ℂ) = 2 := by
     simpa only [pow_two] using sqrt2_sq
   have h : (1 / (Real.sqrt 2 : ℂ)) * (1 / (Real.sqrt 2 : ℂ)) = 1 / 2 := by
-    rw [div_mul_div_comm, hs]
-    norm_num
+    calc
+      _ = (1 * 1) / ((Real.sqrt 2 : ℂ) * (Real.sqrt 2 : ℂ)) := by
+        rw [div_mul_div_comm]
+      _ = 1 / 2 := by rw [hs, one_mul]
+  generalize ha : (1 / (Real.sqrt 2 : ℂ)) = a at h
+  have hh : matH = !![a, a; a, -a] := by
+    simp [matH, neg_div, ha]
+  rw [hh]
   ext i j
   fin_cases i <;> fin_cases j <;>
-    simp [matH, matX, matZ, Matrix.mul_apply, Fin.sum_univ_two,
-      neg_div, h] <;> ring
+    simp [matX, matZ, Matrix.mul_apply, Fin.sum_univ_two] <;>
+    first | ring | linear_combination 2 * h | linear_combination -2 * h
 
 private lemma sum_bits_eq_update {n : ℕ} (q : Fin n) (x : Bits n)
     (f : Bits n → ℂ)
