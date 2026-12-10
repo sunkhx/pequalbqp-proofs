@@ -218,11 +218,25 @@ jobs:
           marker="<!-- pbqp-verdict-$GITHUB_RUN_ID -->"
           state=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$HEAD/statuses?per_page=100" |
             jq -r --arg url "$run_url" --arg attempt "$run_url/attempts/$GITHUB_RUN_ATTEMPT" --arg ctx "$STATUS_CONTEXT" '[.[][] | select(.context==$ctx and (.target_url==$url or .target_url==$attempt) and .creator.login=="github-actions[bot]")][0].state // ""')
-          case "$state" in success) verdict=ACCEPTED ;; failure) verdict=REJECTED ;; error) verdict=FAULT ;; *) exit 0 ;; esac
+          case "$state" in
+            success)
+              verdict=ACCEPTED
+              note="Next: eligible single-file PRs on the current \`main\` base auto-merge via \`land-proof\`. If this branch falls behind \`main\`, rebase linearly onto \`main\` (\`git fetch upstream main && git rebase upstream/main\`) or rerun \`pbqp submit <UNIT> --send\` to re-verify and land (note: GitHub's merge-style Update branch only preserves intake history across proof-only base updates). Unleased PRs settle with 0 proof points and full public attribution."
+              ;;
+            failure)
+              verdict=REJECTED
+              note="Inspect the kernel run logs for the exact Lean 4 or manifest check failure."
+              ;;
+            error)
+              verdict=FAULT
+              note="Checker infrastructure error; rerun this workflow once runners recover."
+              ;;
+            *) exit 0 ;;
+          esac
           comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
           id=$(gh api --paginate --slurp "$comments?per_page=100" |
             jq -r --arg marker "$marker" 'first(.[][] | select(.user.login=="github-actions[bot]" and (.body|startswith($marker))).id) // ""')
-          body=$(printf '%s\n**%s** · `%s` · [kernel run](%s)' "$marker" "$verdict" "$HEAD" "$run_url")
+          body=$(printf '%s\n**%s** · `%s` · [kernel run](%s)\n\n%s' "$marker" "$verdict" "$HEAD" "$run_url" "$note")
           if [[ -n $id ]]; then
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" --silent
           else

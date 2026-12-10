@@ -205,8 +205,9 @@ def home_page(board, models_report, units, head, now, *, lang="zh"):
         )
     )
     cli_cmd = (
+        "# Requires GitHub CLI ('gh auth login') + your personal fork remote\n"
         "curl -fsSL https://desk.onemorebench.com/pbqp/install.sh | sh\n"
-        "pbqp setup && pbqp join bqp\n"
+        "pbqp join bqp\n"
         "pbqp next"
         if join_open
         else (
@@ -725,6 +726,19 @@ def unit_page(board, unit, all_units, stmt_sha256, head, now, *, surplus=(), lan
             f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh check {uid}",
             f"PBQP_DESK_URL=https://desk.onemorebench.com tools/pbqp.sh submit {uid} --send",
         ]
+    open_pr_search = f"{base_url}/pulls?q=" + quote(f"is:pr is:open {uid}", safe="")
+    pr_discovery_html = (
+        '<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--rule);font-size:13px;color:var(--secondary)">'
+        + escape(
+            tr(
+                lang,
+                "提示：Desk 的「待合入」状态仅统计带租约投稿；无租约 PR 不会锁定该题，提交前建议先查看 ",
+                "Note: Desk pr_pending tracks leased submissions only; unleased PRs do not lock a unit. Before starting work, check ",
+            )
+        )
+        + link(open_pr_search, tr(lang, f"GitHub 上 {uid} 的开放 PR ↗", f"open GitHub PRs mentioning {uid} ↗"))
+        + "</div>"
+    )
     cli_text = "\n".join(cli_lines)
     cli_panel = panel(
         tr(lang, "认领、核验与提交命令", "Claim, check & submit"),
@@ -734,7 +748,8 @@ def unit_page(board, unit, all_units, stmt_sha256, head, now, *, surplus=(), lan
         f'<button type="button" class="copy-btn dark" data-copy="{escape(cli_text, quote=True)}">{escape(tr(lang, "复制", "Copy"))}</button>'
         "</div>"
         f'<pre><code>{escape(cli_text)}</code></pre>'
-        "</div>",
+        + pr_discovery_html
+        + "</div>",
         "/desk/row?gap=" + quote(uid, safe=""),
         tr(lang, "原始 JSON", "Raw row JSON"),
     )

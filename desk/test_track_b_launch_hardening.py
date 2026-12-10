@@ -15,7 +15,7 @@ import urllib.error
 
 from desk import export_static, fleet, ledger as ledger_mod, pending, public, test_ledger
 from desk.server import Application
-from fleet.budget import BudgetExceededError, BudgetLedger
+from fleet.budget import BudgetCorruptedError, BudgetExceededError, BudgetLedger
 from fleet.client import FleetDeskClient
 from fleet.runner import PreDispatchError, call_provider, run_cycle
 
@@ -972,6 +972,114 @@ class TrackBLaunchHardeningTests(unittest.TestCase):
             self.assertEqual(len(backups), 2)
             self.assertEqual({p.read_text(encoding="utf-8") for p in backups}, {"SQLITE-first", "SQLITE-second"})
             self.assertEqual(list(custom_state.glob("pre-upgrade-*.sqlite")), [])
+
+    # Post-launch critique: corrupted budget.json fails closed without overwriting or invoking providers
+    def test_post_launch_corrupted_budget_fails_closed_with_zero_provider_calls(self):
+        units = [{"id": "L-fnd-4", "program": "fnd", "kind": "prove", "status": "open", "price": 15, "statement": "True"}]
+        cfg = {
+            "seats": [
+                {
+                    "seat_id": "paid-1",
+                    "role": "prover",
+                    "provider": "openai_compatible",
+                    "model": "gpt-4o-mini",
+                    "api_key_env": "TEST_KEY",
+                    "tracks": ["fnd"],
+                    "enabled": True,
+                }
+            ]
+        }
+        for bad_raw in (b"{not valid json", b'{"date":"2026-12-10","calls":-1,"input_tokens":0,"output_tokens":0,"usd":0}', b'[]'):
+            with self.subTest(bad_raw=bad_raw), tempfile.TemporaryDirectory() as tmp:
+                bpath = Path(tmp) / "budget.json"
+                bpath.write_bytes(bad_raw)
+                bl = BudgetLedger(bpath, max_calls_per_day=10, clock=lambda: 1_796_700_000)
+                with self.assertRaises(BudgetCorruptedError):
+                    bl.load()
+                provider_calls = []
+                with patch("fleet.runner.call_provider", side_effect=lambda *a, **k: provider_calls.append(1)):
+                    out = run_cycle(cfg, ledger=bl, client=None, units=units, dry_run=False)
+                self.assertEqual(provider_calls, [])
+                self.assertEqual(out[0]["action"], "budget_paused")
+                self.assertTrue(out[0].get("corrupted"))
+                # Original corrupted file MUST stay intact (never silently reset to 0!)
+                self.assertEqual(bpath.read_bytes(), bad_raw)
+
+    # Post-launch critique: pbqp join bqp preflights gh/fork BEFORE slow setup and runs setup once
+    def test_post_launch_pbqp_join_preflight_and_single_setup(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            home_dir = root / "clone"
+            bin_dir.mkdir()
+            # Install standalone wrapper into temp bin_dir
+            env_install = dict(
+                os.environ,
+                PBQP_BIN_DIR=str(bin_dir),
+                PBQP_HOME=str(home_dir),
+                PBQP_REPO="example/proofs",
+                PBQP_DESK_URL="https://desk.example.test",
+            )
+            r_inst = subprocess.run(["sh", str(repo_root / "tools" / "install-pbqp.sh")], env=env_install, capture_output=True, text=True)
+            self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+            self.assertNotIn("pbqp setup && pbqp join", r_inst.stdout)
+            pbqp = bin_dir / "pbqp"
+
+            # Create fake local clone with only upstream origin remote and stub tools/pbqp.sh that logs calls
+            subprocess.run(["git", "init", "-q", str(home_dir)], check=True)
+            subprocess.run(["git", "-C", str(home_dir), "remote", "add", "origin", "https://github.com/example/proofs.git"], check=True)
+            (home_dir / "tools").mkdir()
+            log_file = root / "pbqp_calls.log"
+            (home_dir / "tools" / "pbqp.sh").write_text(
+                f'#!/bin/sh\necho "$*" >> "{log_file}"\n', encoding="utf-8"
+            )
+            (home_dir / "tools" / "pbqp.sh").chmod(0o755)
+
+            # Stub `gh` CLI in bin_dir
+            gh_stub = bin_dir / "gh"
+            gh_stub.write_text(
+                '#!/bin/sh\n'
+                'case "$*" in\n'
+                '  *" user "*) echo "alice" ;;\n'
+                '  *" repos/alice/proofs "*) echo "$FAKE_HAS_FORK" ;;\n'
+                '  *) exit 1 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            gh_stub.chmod(0o755)
+            base_env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], PBQP_HOME=str(home_dir), PBQP_REPO="example/proofs")
+
+            # Case 1: existing GitHub fork, no local fork remote -> fails fast BEFORE setup, suggests git remote add fork
+            r_exist = subprocess.run([str(pbqp), "join", "bqp"], env=dict(base_env, FAKE_HAS_FORK="true"), capture_output=True, text=True)
+            self.assertNotEqual(r_exist.returncode, 0)
+            self.assertIn("remote add fork https://github.com/alice/proofs.git", r_exist.stderr)
+            self.assertFalse(log_file.exists())
+
+            # Case 2: no GitHub fork yet -> fails fast BEFORE setup, suggests gh repo fork (never creates fork)
+            r_none = subprocess.run([str(pbqp), "join", "bqp"], env=dict(base_env, FAKE_HAS_FORK="false"), capture_output=True, text=True)
+            self.assertNotEqual(r_none.returncode, 0)
+            self.assertIn('gh repo fork "example/proofs" --remote --remote-name fork', r_none.stderr)
+            self.assertFalse(log_file.exists())
+
+            # Case 3: fork remote configured -> runs setup ONCE and then login --check-fork
+            subprocess.run(["git", "-C", str(home_dir), "remote", "add", "fork", "https://github.com/alice/proofs.git"], check=True)
+            r_ok = subprocess.run([str(pbqp), "join", "bqp"], env=dict(base_env, FAKE_HAS_FORK="true"), capture_output=True, text=True)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls, ["setup", "login --check-fork"])
+
+    # Post-launch critique: /units/<id> links open GitHub PRs; /join.txt & / drop duplicate setup
+    def test_post_launch_unit_open_pr_link_and_clean_join_instructions(self):
+        app = Application(self.fx.ledger, "cid", test_ledger.KEY, lambda: self.fx.now + 30)
+        _, _, join_raw = _call_app(app, "/join.txt")
+        self.assertNotIn(b"pbqp setup && pbqp join", join_raw)
+        self.assertIn(b"pbqp join bqp", join_raw)
+        self.assertIn(b"gh auth login", join_raw)
+        _, _, home_raw = _call_app(app, "/")
+        self.assertNotIn(b"pbqp setup && pbqp join", home_raw)
+        _, _, unit_raw = _call_app(app, "/units/L-fnd-7")
+        self.assertIn(b"/pulls?q=is%3Apr%20is%3Aopen%20L-fnd-7", unit_raw)
 
 
 if __name__ == "__main__":

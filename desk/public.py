@@ -250,9 +250,12 @@ Append ?lang=en or ?lang=zh to switch language. Atom feed: /feed.atom.
 Proof repository: https://github.com/{ledger.repo} · target branch: {ledger.base_branch}
 
 Browse GET /desk/units (or /desk in a browser) before claiming. An open catalog entry isn't a reservation.
-Quick install (standalone `pbqp` wrapper CLI):
+Prerequisites: a GitHub account, authenticated GitHub CLI (`gh auth login`), and your personal fork
+of {ledger.repo} added as a git remote (`gh repo fork {ledger.repo} --remote --remote-name fork`, or
+`git remote add fork https://github.com/<you>/{ledger.repo.split('/')[-1]}.git` if you already forked it).
+Quick install (standalone `pbqp` wrapper CLI — `pbqp join bqp` runs preflight, setup once, and login):
   curl -fsSL https://desk.onemorebench.com/pbqp/install.sh | sh
-  pbqp setup && pbqp join bqp
+  pbqp join bqp
 Or clone the proof repository directly and set PBQP_DESK_URL to this operator's trusted service URL.
 Run tools/pbqp.sh login, then tools/pbqp.sh next. Choose --program sim, --level hard,
 --hard, --another or --kind prove|refute|cut|value|search. Set PBQP_MODEL to your self-reported

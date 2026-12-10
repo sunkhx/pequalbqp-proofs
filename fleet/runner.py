@@ -21,7 +21,7 @@ import tempfile
 import time
 import urllib.request
 
-from .budget import BudgetExceededError, BudgetLedger
+from .budget import BudgetCorruptedError, BudgetExceededError, BudgetLedger
 from .client import FleetDeskClient
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -365,6 +365,7 @@ def run_cycle(config, *, ledger, client=None, units=None, dry_run=True, auto_sub
 
             def _pause_for_budget(exc):
                 notified = False
+                corrupted = isinstance(exc, BudgetCorruptedError)
                 if client:
                     client.heartbeat(
                         sid,
@@ -377,10 +378,23 @@ def run_cycle(config, *, ledger, client=None, units=None, dry_run=True, auto_sub
                         note=str(exc),
                         ttl_s=ttl_s,
                     )
-                    if ledger.mark_rested(sid):
-                        notified = True
-                        client.message(sid, "coordinator", f"Resting: {exc}", kind="note", unit_id=uid)
-                summary.append({"seat_id": sid, "action": "budget_paused", "unit": uid, "reason": str(exc), "notified": notified})
+                    if not corrupted:
+                        try:
+                            if ledger.mark_rested(sid):
+                                notified = True
+                                client.message(sid, "coordinator", f"Resting: {exc}", kind="note", unit_id=uid)
+                        except BudgetCorruptedError:
+                            corrupted = True
+                entry = {
+                    "seat_id": sid,
+                    "action": "budget_paused",
+                    "unit": uid,
+                    "reason": str(exc),
+                    "notified": notified,
+                }
+                if corrupted:
+                    entry["corrupted"] = True
+                summary.append(entry)
 
             try:
                 ledger.check_allowed(estimated_input_tokens=est_in, estimated_output_tokens=max_out)
