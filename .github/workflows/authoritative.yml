@@ -228,14 +228,16 @@ jobs:
           files_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" 2>/dev/null || echo '[]')
           proof_path=$(jq -r 'if (type=="array" and length==1) then (.[0].filename // "") else "" end' <<< "$files_json")
           [[ "$base_ref" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && "$base_ref" != *".."* ]] || base_ref="main"
-          [[ "$head_repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || head_repo="<FORK_OWNER>/<FORK_REPO>"
+          [[ "$head_repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ && "$head_repo" != *".."* ]] || head_repo="<FORK_OWNER>/<FORK_REPO>"
           [[ "$head_ref" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && "$head_ref" != *".."* ]] || head_ref="<PR_BRANCH>"
           [[ "$proof_path" =~ ^lean/PEqualBQP/Outside/[A-Za-z0-9_]+\.lean$ ]] || proof_path="<PROOF_FILE>"
           rebase_cmd=$(cat <<EOF
           \`\`\`sh
-          git fetch https://github.com/${GITHUB_REPOSITORY}.git ${base_ref} && git checkout --detach FETCH_HEAD
-          git fetch https://github.com/${head_repo}.git refs/heads/${head_ref} && git checkout FETCH_HEAD -- ${proof_path}
-          git commit -m "Rebase proof onto ${base_ref}"
+          git fetch https://github.com/${GITHUB_REPOSITORY}.git ${base_ref} && \\
+          git checkout --detach FETCH_HEAD && \\
+          git fetch https://github.com/${head_repo}.git refs/heads/${head_ref} && \\
+          git checkout FETCH_HEAD -- ${proof_path} && \\
+          git commit -m "Rebase proof onto ${base_ref}" && \\
           git push --force-with-lease=refs/heads/${head_ref}:${HEAD} https://github.com/${head_repo}.git HEAD:refs/heads/${head_ref}
           \`\`\`
           EOF
