@@ -1,0 +1,106 @@
+name: Verify L-fnd-9 before contribution
+
+on:
+  push:
+    branches: [verify-l-fnd-9-v2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-l-fnd-9-v2-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.event.repository.fork == true && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE_REV: af625410233bfccbdfaee8f59df9b4f5e1416a02
+      PBQP_DESK_URL: ''
+      MATHLIB_NO_CACHE_ON_UPDATE: '1'
+      LAKE_ARTIFACT_CACHE: 'false'
+    steps:
+      - name: Check out the exact verification commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the original checker and the exact proof bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PEQUALBQP_HOME=$RUNNER_TEMP/pbqp-home" >> "$GITHUB_ENV"
+          git merge-base --is-ancestor "$BASE_REV" HEAD
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import subprocess
+
+          proof = pathlib.Path('lean/PEqualBQP/Outside/L_fnd_9.lean')
+          changed = set(subprocess.check_output(
+              ['git', 'diff', '--name-only', os.environ['BASE_REV'], 'HEAD'],
+              text=True).splitlines())
+          expected = {
+              str(proof),
+              '.github/workflows/verify-l-fnd-9-v2.yml',
+          }
+          if changed != expected:
+              raise SystemExit('Unexpected changes relative to the fixed upstream revision: ' + repr(changed))
+          if proof.is_symlink() or not proof.is_file():
+              raise SystemExit('Expected a regular proof source file')
+          actual = hashlib.sha256(proof.read_bytes()).hexdigest()
+          if subprocess.check_output(['git', 'hash-object', str(proof)], text=True).strip() != 'c05e67935e89e54229c0092455b5508a757d10c3':
+              raise SystemExit('Proof source SHA-256 mismatch')
+          print('Fixed upstream revision:', os.environ['BASE_REV'])
+          print('Proof SHA-256:', actual)
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write('PROOF_SHA256=' + actual + '\n')
+          PY
+          python3 -I tools/file-guard.py lean/PEqualBQP/Outside/L_fnd_9.lean PEqualBQP.Defs
+
+      - name: Install the pinned elan and Lean toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh .github/scripts/install-elan.sh v4.4.0 \
+            0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2 \
+            "$HOME/.elan" "$(<lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the fixed definitions and checker
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/pbqp.sh setup
+
+      - name: Compile for diagnostics
+        shell: bash
+        run: |
+          cd lean
+          lake env lean PEqualBQP/Outside/L_fnd_9.lean
+
+      - name: Run the unchanged authoritative checker
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/pbqp.sh check L-fnd-9 2>&1 | tee "$RUNNER_TEMP/L_fnd_9-check.log"
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          log = pathlib.Path(os.environ['RUNNER_TEMP'], 'L_fnd_9-check.log').read_text()
+          accepted = [line for line in log.splitlines()
+                      if line.startswith('ACCEPTED (check): PEqualBQP.Outside.L_fnd_9;')]
+          manifests = [line for line in log.splitlines() if line.startswith('MANIFEST ')]
+          if len(accepted) != 1 or len(manifests) != 1:
+              raise SystemExit('The original checker did not emit one acceptance and one manifest')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('### L-fnd-9 verification\n\n')
+              summary.write('Proof SHA-256: `' + os.environ['PROOF_SHA256'] + '`\n\n')
+              summary.write('```text\n' + accepted[0] + '\n```\n')
+          PY
+
